@@ -34,6 +34,12 @@ pub const SCALE_HAZE_C: i64 = 501;
 
 const BUF: usize = 5 * 1024 * 1024;
 
+/// Nghỉ trước khi thử lại khi máy không trả lời kịp
+#[cfg(not(test))]
+const RETRY_PAUSE: std::time::Duration = std::time::Duration::from_millis(1500);
+#[cfg(test)]
+const RETRY_PAUSE: std::time::Duration = std::time::Duration::from_millis(10);
+
 /// Kết quả một lần chờ sự kiện
 #[derive(Debug, Clone, Default)]
 pub struct WaitResult {
@@ -63,6 +69,31 @@ pub trait ByKApi: Send + Sync {
 // ---------------------------------------------------------------------------------------------
 pub fn command_xml(cmd: i32, params: &str) -> String {
     format!("<?xml version=\"1.0\" encoding=\"utf-8\"?><Command Id=\"{cmd}\">{params}</Command>")
+}
+
+/// Phân loại câu trả lời của máy.
+#[derive(Debug, PartialEq)]
+pub enum Reply {
+    /// Đúng câu trả lời cho lệnh vừa gửi (hoặc không ghi Id)
+    Ok,
+    /// Máy báo lỗi (mã, nội dung). Mã 510 = hết thời gian chờ, máy không trả lời kịp
+    Error(String, String),
+    /// Câu trả lời của một lệnh KHÁC (thường là lệnh trước đó bị hết giờ, nay mới về) -> lệch nhịp
+    Stale(i32),
+}
+
+pub const ERR_TIMEOUT: &str = "510";
+
+pub fn classify_reply(xml: &str, cmd: i32) -> Reply {
+    let Ok(doc) = roxmltree::Document::parse(xml.trim_start_matches('\u{feff}').trim()) else { return Reply::Ok };
+    if let Some(e) = doc.descendants().find(|n| n.has_tag_name("Error")) {
+        let text = e.text().unwrap_or("").trim().to_string();
+        return Reply::Error(e.attribute("Code").unwrap_or("").to_string(), if text.is_empty() { e.attribute("Text").unwrap_or("").to_string() } else { text });
+    }
+    match doc.descendants().find(|n| n.has_tag_name("CommandResult")).and_then(|n| n.attribute("Id")).and_then(|x| x.trim().parse::<i32>().ok()) {
+        Some(id) if id != cmd => Reply::Stale(id),
+        _ => Reply::Ok,
+    }
 }
 
 const START_ONLINE_PARAMS: &str = "<Parameters><ParameterBool Name=\"Transmission\" Value=\"true\" />\
@@ -203,7 +234,8 @@ impl Session {
         (self.repaint)();
     }
 
-    fn command(&self, ident: &str, cmd: i32, params: &str) -> Result<String, String> {
+    /// Gửi 1 lệnh, trả về câu trả lời thô (không kiểm tra nội dung).
+    fn send_raw(&self, ident: &str, cmd: i32, params: &str) -> Result<String, String> {
         let xml = command_xml(cmd, params);
         self.log(&format!(">> {xml}"));
         match self.api.send_receive(ident, &xml) {
@@ -211,11 +243,54 @@ impl Session {
                 self.log(&format!("<< {r}"));
                 Ok(r)
             }
-            Err(rc) => Err(format!("BykCommunicationDLL Error: {rc}")),
+            Err(rc) => {
+                self.log(&format!("<< (lỗi DLL {rc})"));
+                Err(format!("BykCommunicationDLL Error: {rc}"))
+            }
         }
     }
 
+    /// Gửi lệnh và KIỂM TRA câu trả lời. Máy hết giờ (510) hoặc trả lời lệch nhịp (câu trả lời của lệnh cũ)
+    /// -> đồng bộ lại rồi gửi lại 1 lần. Lỗi khác -> Err.
+    fn command(&self, ident: &str, cmd: i32, params: &str) -> Result<String, String> {
+        let mut last = String::new();
+        for attempt in 0..2 {
+            let r = self.send_raw(ident, cmd, params)?;
+            match classify_reply(&r, cmd) {
+                Reply::Ok => return Ok(r),
+                Reply::Error(code, text) if code != ERR_TIMEOUT => return Err(format!("Máy báo lỗi {code}: {text}")),
+                Reply::Error(code, text) => last = format!("máy không trả lời kịp (lỗi {code}: {text})"),
+                Reply::Stale(id) => last = format!("nhận nhầm câu trả lời của lệnh {id} (lệch nhịp)"),
+            }
+            self.log(&format!("lệnh {cmd}: {last}"));
+            if attempt == 0 && !self.stop.load(Ordering::Relaxed) {
+                std::thread::sleep(RETRY_PAUSE);
+                self.resync(ident);
+            }
+        }
+        Err(format!("Lệnh {cmd}: {last}"))
+    }
+
+    /// Xả các câu trả lời trễ còn tồn: gửi lệnh vô hại 4 (đọc thông tin máy) cho tới khi nhận đúng câu trả lời của nó.
+    fn resync(&self, ident: &str) -> bool {
+        for _ in 0..4 {
+            if self.stop.load(Ordering::Relaxed) {
+                return false;
+            }
+            if let Ok(r) = self.send_raw(ident, CMD_DEVICE_INFO, "") {
+                if classify_reply(&r, CMD_DEVICE_INFO) == Reply::Ok {
+                    self.log("đồng bộ lại với máy: OK");
+                    return true;
+                }
+            }
+            std::thread::sleep(RETRY_PAUSE);
+        }
+        self.log("đồng bộ lại với máy: KHÔNG được");
+        false
+    }
+
     fn run(&mut self, ip: &str) {
+        self.log(&format!("=== Haze Gard {} – bắt đầu kết nối máy i ===", env!("CARGO_PKG_VERSION")));
         self.api.enable_tcpip();
         let ip = ip.trim();
         if !ip.is_empty() {
@@ -274,8 +349,17 @@ impl Session {
         let serial = self.command(ident, CMD_DEVICE_INFO, "").map(|x| parse_serial(&x)).unwrap_or_default();
         self.ident = Some(ident.to_string());
         if let Err(e) = self.command(ident, CMD_START_ONLINE, START_ONLINE_PARAMS) {
-            self.send(Event::Error(e));
-            return;
+            // Lần trước tắt chương trình có thể máy chưa kịp thoát Online (lệnh 401 hết giờ):
+            // tắt Online rồi bật lại 1 lần.
+            self.log(&format!("bật Online lỗi: {e} -> thử tắt Online (401) rồi bật lại"));
+            let _ = self.command(ident, CMD_STOP_ONLINE, "");
+            if let Err(e2) = self.command(ident, CMD_START_ONLINE, START_ONLINE_PARAMS) {
+                self.send(Event::Error(format!(
+                    "Máy i không phản hồi lệnh bật Online ({e2}).\nTắt rồi bật lại máy haze-gard i (hoặc rút/cắm lại cáp USB), \
+                     sau đó mở lại chương trình. Kết quả đo lúc này có thể không đúng."
+                )));
+                return;
+            }
         }
         self.online.store(true, Ordering::Relaxed);
         self.send(Event::ConnectedI { serial, identifier: ident.to_string() });
@@ -586,6 +670,73 @@ mod tests {
         assert_eq!(sent.last().unwrap(), "deinit");
         let logtext = std::fs::read_to_string(&log).unwrap_or_default();
         assert!(logtext.contains("bỏ qua kết quả trùng"), "{logtext}");
+        let _ = std::fs::remove_file(log);
+    }
+
+    /// Câu trả lời thật lấy từ hazegard_raw.log của máy i (2088061)
+    const TIMEOUT_510: &str = r#"<?xml version="1.0" encoding="utf-8" ?><CommandResult Id="3" SourceId="1" DestinationId="11"><Error Code="510">Timeout happened. Message could not be received in time.</Error></CommandResult>"#;
+    const OK_400: &str = r#"<?xml version="1.0" encoding="utf-8" ?><CommandResult Id="400" Name="OnlineStart"><Data><DataValueCollection><String Name="Result" Value="OK" /></DataValueCollection></Data></CommandResult>"#;
+    const OK_401: &str = r#"<?xml version="1.0" encoding="utf-8" ?><CommandResult Id="401" Name="OnlineEnd"><Data><DataValueCollection><String Name="Result" Value="OK" /></DataValueCollection></Data></CommandResult>"#;
+    const OK_4: &str = r#"<?xml version="1.0" encoding="utf-8" ?><CommandResult Id="4" Name="GetInstrumentInfo"><Data><DataValueCollection><String Name="SerialNumber" Value="2088061" /></DataValueCollection></Data></CommandResult>"#;
+
+    #[test]
+    fn reply_classification() {
+        assert_eq!(classify_reply(OK_400, 400), Reply::Ok);
+        assert_eq!(classify_reply(OK_400, 401), Reply::Stale(400));
+        assert!(matches!(classify_reply(TIMEOUT_510, 400), Reply::Error(c, _) if c == ERR_TIMEOUT));
+        assert_eq!(classify_reply("<CommandResult/>", 400), Reply::Ok);
+    }
+
+    /// Máy giả tái hiện sự cố 30/11: lệnh 400 hết giờ (510), câu trả lời của nó về trễ ở lệnh sau (lệch nhịp).
+    struct Laggy {
+        sent: Mutex<Vec<String>>,
+        late: Mutex<Vec<&'static str>>,
+        timed_out_once: Mutex<bool>,
+    }
+    impl ByKApi for Laggy {
+        fn enable_tcpip(&self) {}
+        fn set_ip_range(&self, _ip: [u8; 4]) {}
+        fn init(&self, _n: &str, _k: &str) -> i32 { 0 }
+        fn de_init(&self) {}
+        fn register_event(&self, _id: i32) {}
+        fn list_all(&self) -> Result<String, i32> { Ok(r#"<Instruments><Instrument Identifier="USB0"/></Instruments>"#.into()) }
+        fn init_connection(&self, _i: &str) -> i32 { 0 }
+        fn send_receive(&self, _i: &str, xml: &str) -> Result<String, i32> {
+            self.sent.lock().unwrap().push(xml.to_string());
+            let id = xml.split("Id=\"").nth(1).unwrap().split('"').next().unwrap();
+            let mut late = self.late.lock().unwrap();
+            if !late.is_empty() {
+                return Ok(late.remove(0).to_string()); // câu trả lời trễ của lệnh trước
+            }
+            let mut t = self.timed_out_once.lock().unwrap();
+            if id == "400" && !*t {
+                *t = true;
+                late.push(OK_400); // máy làm xong 400 nhưng trả lời quá giờ
+                return Ok(TIMEOUT_510.into());
+            }
+            Ok(match id { "4" => OK_4, "400" => OK_400, "401" => OK_401, _ => "<CommandResult/>" }.to_string())
+        }
+        fn wait_event(&self) -> WaitResult {
+            std::thread::sleep(Duration::from_millis(20));
+            WaitResult::default()
+        }
+        fn cancel_wait(&self) {}
+    }
+
+    #[test]
+    fn recovers_from_timeout_and_stale_reply() {
+        let api = Arc::new(Laggy { sent: Mutex::new(vec![]), late: Mutex::new(vec![]), timed_out_once: Mutex::new(false) });
+        let (tx, rx) = channel();
+        let log = std::env::temp_dir().join(format!("hz_lag_{}.log", std::process::id()));
+        let mut inst = InstrumentI::start(api.clone(), tx, log.clone(), String::new(), || {});
+        let a = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(matches!(&a, Event::ConnectedI { .. }), "phải kết nối được sau khi đồng bộ lại: {a:?}");
+        Device::stop(&mut inst);
+        let sent = api.sent.lock().unwrap().clone();
+        // 4, 400 (hết giờ) -> đồng bộ: 4 (nhận nhầm 400), 4 (đúng) -> gửi lại 400 -> ... -> 401 khi dừng
+        assert_eq!(ids(&sent), vec!["4", "400", "4", "4", "400", "401"]);
+        let text = std::fs::read_to_string(&log).unwrap_or_default();
+        assert!(text.contains("không trả lời kịp") && text.contains("đồng bộ lại với máy: OK"), "{text}");
         let _ = std::fs::remove_file(log);
     }
 
