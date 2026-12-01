@@ -40,6 +40,8 @@ pub struct WaitResult {
     pub ev_type: i32,
     pub ident: String,
     pub code: i32,
+    /// Dữ liệu kèm sự kiện (vd kết quả đo dạng XML gửi kèm sự kiện "đo xong"); rỗng nếu không có
+    pub data: String,
 }
 
 pub trait ByKApi: Send + Sync {
@@ -72,6 +74,8 @@ pub struct Measure {
     pub t: Option<f64>,
     pub h: Option<f64>,
     pub timestamp: Option<String>,
+    /// Mã định danh lần đo (thuộc tính Guid) – dùng để không ghi trùng 1 lần đo
+    pub guid: Option<String>,
 }
 
 /// Kết quả lệnh 403; Err nếu máy báo lỗi hoặc XML hỏng.
@@ -91,8 +95,10 @@ pub fn parse_measure(xml: &str) -> Result<Measure, String> {
             _ => {}
         }
     }
-    let timestamp = doc.descendants().find(|n| n.has_tag_name("MeasureValue")).and_then(|n| n.attribute("TimeStamp")).map(String::from);
-    Ok(Measure { t, h, timestamp })
+    let mv = doc.descendants().find(|n| n.has_tag_name("MeasureValue"));
+    let timestamp = mv.and_then(|n| n.attribute("TimeStamp")).map(String::from);
+    let guid = mv.and_then(|n| n.attribute("Guid")).map(String::from);
+    Ok(Measure { t, h, timestamp, guid })
 }
 
 pub fn parse_serial(xml: &str) -> String {
@@ -130,7 +136,7 @@ impl InstrumentI {
         let online = Arc::new(AtomicBool::new(false));
         let (s2, o2, a2) = (stop.clone(), online.clone(), api.clone());
         let handle = std::thread::spawn(move || {
-            let mut sess = Session { api: a2, tx: events, stop: s2, online: o2, raw: Mutex::new(std::fs::OpenOptions::new().create(true).append(true).open(raw_log).ok()), ident: None, repaint: Box::new(repaint) };
+            let mut sess = Session { api: a2, tx: events, stop: s2, online: o2, raw: Mutex::new(std::fs::OpenOptions::new().create(true).append(true).open(raw_log).ok()), ident: None, last_guid: None, repaint: Box::new(repaint) };
             sess.run(&ip);
         });
         Self { stop, online, api, handle: Some(handle) }
@@ -176,6 +182,8 @@ struct Session {
     online: Arc<AtomicBool>,
     raw: Mutex<Option<std::fs::File>>,
     ident: Option<String>,
+    /// Guid của lần đo vừa ghi (chống ghi trùng)
+    last_guid: Option<String>,
     repaint: Box<dyn Fn() + Send>,
 }
 
@@ -184,7 +192,8 @@ impl Session {
         use std::io::Write;
         if let Ok(mut g) = self.raw.lock() {
             if let Some(f) = g.as_mut() {
-                let _ = writeln!(f, "{s}");
+                // thêm mốc thời gian (có mili giây) để biết trình tự và độ trễ giữa các sự kiện
+                let _ = writeln!(f, "[{}] {s}", chrono::Local::now().format("%H:%M:%S%.3f"));
             }
         }
     }
@@ -233,6 +242,7 @@ impl Session {
         }
         while !self.stop.load(Ordering::Relaxed) {
             let w = self.api.wait_event();
+            self.log(&format!("EVENT type={} ident={} code={} data({})={}", w.ev_type, w.ident, w.code, w.data.len(), w.data));
             if self.stop.load(Ordering::Relaxed) {
                 break;
             }
@@ -245,7 +255,7 @@ impl Session {
                         self.send(Event::Error("Máy i bị rút / mất kết nối.".into()));
                     }
                 }
-                EV_STATUS if self.ident.as_deref() == Some(w.ident.as_str()) => self.status(w.code),
+                EV_STATUS if self.ident.as_deref() == Some(w.ident.as_str()) => self.status(w.code, &w.data),
                 _ => std::thread::sleep(std::time::Duration::from_millis(50)),
             }
         }
@@ -271,12 +281,28 @@ impl Session {
         self.send(Event::ConnectedI { serial, identifier: ident.to_string() });
     }
 
-    fn status(&mut self, code: i32) {
+    fn status(&mut self, code: i32, data: &str) {
         match code {
             ST_MEASURE_END => {
-                let id = self.ident.clone().unwrap_or_default();
-                match self.command(&id, CMD_READ_ONLINE, "").and_then(|x| parse_measure(&x)) {
-                    Ok(m) => self.send(Event::Result { t: m.t, h: m.h }),
+                // Giống phần mềm gốc (InstrumentHazeGard.InstrumentStatus): nếu sự kiện "đo xong" đã kèm
+                // kết quả thì dùng luôn, KHÔNG gửi lệnh 403. Chỉ khi sự kiện không kèm dữ liệu mới đọc bằng 403.
+                // (Gửi 403 khi máy đã đẩy kết quả làm máy i treo màn hình rồi đo lặp lại.)
+                let data = data.trim_matches(char::from(0)).trim();
+                let res = if !data.is_empty() {
+                    parse_measure(data)
+                } else {
+                    let id = self.ident.clone().unwrap_or_default();
+                    self.command(&id, CMD_READ_ONLINE, "").and_then(|x| parse_measure(&x))
+                };
+                match res {
+                    Ok(m) => {
+                        if m.guid.is_some() && m.guid == self.last_guid {
+                            self.log(&format!("bỏ qua kết quả trùng (Guid {})", m.guid.as_deref().unwrap_or("")));
+                            return;
+                        }
+                        self.last_guid = m.guid.clone();
+                        self.send(Event::Result { t: m.t, h: m.h })
+                    }
                     Err(e) => self.send(Event::Error(format!("Đọc kết quả lỗi: {e}"))),
                 }
             }
@@ -442,7 +468,7 @@ pub mod dll {
             let mut data = vec![0u8; 5125];
             unsafe { (self.wait)(7, &mut ev, ident.as_mut_ptr(), 60, &mut code, data.as_mut_ptr(), 5125, &mut dlen) };
             let end = ident.iter().position(|&b| b == 0).unwrap_or(ident.len());
-            WaitResult { ev_type: ev, ident: String::from_utf8_lossy(&ident[..end]).into_owned(), code }
+            WaitResult { ev_type: ev, ident: String::from_utf8_lossy(&ident[..end]).into_owned(), code, data: cut(&data, dlen) }
         }
         fn cancel_wait(&self) {
             unsafe { (self.cancel)() }
@@ -458,6 +484,7 @@ mod tests {
     use std::sync::{Condvar, Mutex};
     use std::time::Duration;
 
+    const MEAS2: &str = r#"<CommandResult><Data><MeasureValue Guid="y" TimeStamp="2026-11-11T10:01:00"><ScaleValue Id="500" Value="84.5"/><ScaleValue Id="501" Value="1.60"/></MeasureValue></Data></CommandResult>"#;
     const MEAS: &str = r#"<CommandResult><Data><MeasureValue Guid="x" TimeStamp="2026-11-11T10:00:00"><ScaleValue Id="500" Value="85.0"/><ScaleValue Id="501" Value="1.57"/><ScaleValue Id="506" Value="99.1"/></MeasureValue></Data></CommandResult>"#;
     const INFO: &str = r#"<CommandResult><Data><DataValueCollection><DataValue Name="Foo" Value="1"/><DataValue Name="SerialNumber" Value="2088061"/></DataValueCollection></Data></CommandResult>"#;
 
@@ -474,12 +501,13 @@ mod tests {
     /// Máy giả: ghi lại lệnh, bắn 1 sự kiện "đo xong", rồi chờ cancel.
     struct Fake {
         sent: Mutex<Vec<String>>,
-        fired: Mutex<bool>,
+        /// các sự kiện "đo xong" sẽ phát lần lượt: dữ liệu kèm theo ("" = không kèm)
+        script: Mutex<Vec<&'static str>>,
         cancel: (Mutex<bool>, Condvar),
     }
     impl Fake {
-        fn new() -> Arc<Self> {
-            Arc::new(Self { sent: Mutex::new(vec![]), fired: Mutex::new(false), cancel: (Mutex::new(false), Condvar::new()) })
+        fn new(script: Vec<&'static str>) -> Arc<Self> {
+            Arc::new(Self { sent: Mutex::new(vec![]), script: Mutex::new(script), cancel: (Mutex::new(false), Condvar::new()) })
         }
     }
     impl ByKApi for Fake {
@@ -504,19 +532,19 @@ mod tests {
             let id = xml.split("Id=\"").nth(1).unwrap().split('"').next().unwrap();
             Ok(match id {
                 "4" => INFO,
-                "403" => MEAS,
+                "403" => MEAS2,
                 _ => "<CommandResult/>",
             }
             .to_string())
         }
         fn wait_event(&self) -> WaitResult {
-            let mut f = self.fired.lock().unwrap();
-            if !*f {
-                *f = true;
-                std::thread::sleep(Duration::from_millis(100));
-                return WaitResult { ev_type: EV_STATUS, ident: "USB0".into(), code: ST_MEASURE_END };
+            let mut sc = self.script.lock().unwrap();
+            if !sc.is_empty() {
+                let data = sc.remove(0);
+                std::thread::sleep(Duration::from_millis(50));
+                return WaitResult { ev_type: EV_STATUS, ident: "USB0".into(), code: ST_MEASURE_END, data: data.into() };
             }
-            drop(f);
+            drop(sc);
             let (m, c) = &self.cancel;
             let mut g = m.lock().unwrap();
             while !*g {
@@ -530,9 +558,15 @@ mod tests {
         }
     }
 
+    fn ids(sent: &[String]) -> Vec<String> {
+        sent.iter().filter(|x| x.starts_with("<?xml")).map(|x| x.split("Id=\"").nth(1).unwrap().split('"').next().unwrap().to_string()).collect()
+    }
+
+    /// Phiên đầy đủ: (1) sự kiện kèm kết quả -> dùng luôn, KHÔNG gửi 403; (2) cùng kết quả lặp lại -> bỏ qua;
+    /// (3) sự kiện không kèm dữ liệu -> đọc bằng lệnh 403.
     #[test]
     fn full_session_with_fake_dll() {
-        let fake = Fake::new();
+        let fake = Fake::new(vec![MEAS, MEAS, ""]);
         let (tx, rx) = channel();
         let log = std::env::temp_dir().join(format!("hz_i_{}.log", std::process::id()));
         let mut inst = InstrumentI::start(fake.clone(), tx, log.clone(), String::new(), || {});
@@ -540,14 +574,18 @@ mod tests {
         assert!(matches!(&a, Event::ConnectedI { serial, identifier } if serial == "2088061" && identifier == "USB0"), "{a:?}");
         let b = rx.recv_timeout(Duration::from_secs(5)).unwrap();
         assert!(matches!(b, Event::Result { t: Some(t), h: Some(h) } if t == 85.0 && h == 1.57), "{b:?}");
+        let c = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(matches!(c, Event::Result { t: Some(t), h: Some(h) } if t == 84.5 && h == 1.60), "kết quả trùng phải bị bỏ qua: {c:?}");
+        assert!(rx.recv_timeout(Duration::from_millis(300)).is_err(), "không được có kết quả thừa");
         assert!(inst.is_online());
         Device::stop(&mut inst);
         let sent = fake.sent.lock().unwrap().clone();
-        let ids: Vec<&str> = sent.iter().filter(|x| x.starts_with("<?xml")).map(|x| x.split("Id=\"").nth(1).unwrap().split('"').next().unwrap()).collect();
-        assert_eq!(ids, vec!["4", "400", "403", "401"]);
+        assert_eq!(ids(&sent), vec!["4", "400", "403", "401"], "403 chỉ gửi cho sự kiện không kèm dữ liệu");
         assert!(sent[0].starts_with("init BykGardnerInstrumentUnits"));
         assert!(sent.iter().any(|x| x.contains("Name=\"Transmission\" Value=\"true\"") && x.contains("Name=\"Clarity\" Value=\"false\"")));
         assert_eq!(sent.last().unwrap(), "deinit");
+        let logtext = std::fs::read_to_string(&log).unwrap_or_default();
+        assert!(logtext.contains("bỏ qua kết quả trùng"), "{logtext}");
         let _ = std::fs::remove_file(log);
     }
 
@@ -574,7 +612,7 @@ mod tests {
         assert_eq!(parse_serial(&r), "2088061");
         assert_eq!(api.send_receive("USB0", "bad").unwrap_err(), 5);
         let w = api.wait_event();
-        assert_eq!((w.ev_type, w.ident.as_str(), w.code), (EV_STATUS, "USB0", ST_MEASURE_END));
+        assert_eq!((w.ev_type, w.ident.as_str(), w.code, w.data.as_str()), (EV_STATUS, "USB0", ST_MEASURE_END, "<x/>"));
         api.de_init();
         let _ = std::fs::remove_dir_all(dir);
     }
@@ -604,7 +642,7 @@ int SendReceive(const char*i,const char*x,unsigned int len,unsigned char*buf,uns
   strcpy((char*)buf,s); *n=(int)strlen(s); return 0; }
 int waitForEventDataEx(int mask,int*ev,unsigned char*ident,unsigned int isz,int*code,unsigned char*data,unsigned int dsz,int*dlen);
 int waitForEventDataEx(int mask,int*ev,unsigned char*ident,unsigned int isz,int*code,unsigned char*data,unsigned int dsz,int*dlen){
-  if(mask!=7||isz!=60||dsz!=5125) return 9; *ev=4; strcpy((char*)ident,"USB0"); *code=-2147483236; *dlen=0; return 0; }
+  if(mask!=7||isz!=60||dsz!=5125) return 9; *ev=4; strcpy((char*)ident,"USB0"); *code=-2147483236; strcpy((char*)data,"<x/>"); *dlen=4; return 0; }
 void cancelWaitForEvent(void);
 void cancelWaitForEvent(void){}
 "#;
