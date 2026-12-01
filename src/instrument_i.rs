@@ -34,12 +34,20 @@ pub const SCALE_HAZE_C: i64 = 501;
 
 const BUF: usize = 5 * 1024 * 1024;
 
+/// Nghỉ trước khi thử lại khi máy không trả lời kịp
+#[cfg(not(test))]
+const RETRY_PAUSE: std::time::Duration = std::time::Duration::from_millis(1500);
+#[cfg(test)]
+const RETRY_PAUSE: std::time::Duration = std::time::Duration::from_millis(10);
+
 /// Kết quả một lần chờ sự kiện
 #[derive(Debug, Clone, Default)]
 pub struct WaitResult {
     pub ev_type: i32,
     pub ident: String,
     pub code: i32,
+    /// Dữ liệu kèm sự kiện (vd kết quả đo dạng XML gửi kèm sự kiện "đo xong"); rỗng nếu không có
+    pub data: String,
 }
 
 pub trait ByKApi: Send + Sync {
@@ -63,6 +71,31 @@ pub fn command_xml(cmd: i32, params: &str) -> String {
     format!("<?xml version=\"1.0\" encoding=\"utf-8\"?><Command Id=\"{cmd}\">{params}</Command>")
 }
 
+/// Phân loại câu trả lời của máy.
+#[derive(Debug, PartialEq)]
+pub enum Reply {
+    /// Đúng câu trả lời cho lệnh vừa gửi (hoặc không ghi Id)
+    Ok,
+    /// Máy báo lỗi (mã, nội dung). Mã 510 = hết thời gian chờ, máy không trả lời kịp
+    Error(String, String),
+    /// Câu trả lời của một lệnh KHÁC (thường là lệnh trước đó bị hết giờ, nay mới về) -> lệch nhịp
+    Stale(i32),
+}
+
+pub const ERR_TIMEOUT: &str = "510";
+
+pub fn classify_reply(xml: &str, cmd: i32) -> Reply {
+    let Ok(doc) = roxmltree::Document::parse(xml.trim_start_matches('\u{feff}').trim()) else { return Reply::Ok };
+    if let Some(e) = doc.descendants().find(|n| n.has_tag_name("Error")) {
+        let text = e.text().unwrap_or("").trim().to_string();
+        return Reply::Error(e.attribute("Code").unwrap_or("").to_string(), if text.is_empty() { e.attribute("Text").unwrap_or("").to_string() } else { text });
+    }
+    match doc.descendants().find(|n| n.has_tag_name("CommandResult")).and_then(|n| n.attribute("Id")).and_then(|x| x.trim().parse::<i32>().ok()) {
+        Some(id) if id != cmd => Reply::Stale(id),
+        _ => Reply::Ok,
+    }
+}
+
 const START_ONLINE_PARAMS: &str = "<Parameters><ParameterBool Name=\"Transmission\" Value=\"true\" />\
 <ParameterBool Name=\"Haze\" Value=\"true\" /><ParameterBool Name=\"Clarity\" Value=\"false\" />\
 <ParameterBool Name=\"Continuous\" Value=\"false\" /><ParameterInt32 Name=\"Continuous_Delay\" Value=\"0\" /></Parameters>";
@@ -72,6 +105,8 @@ pub struct Measure {
     pub t: Option<f64>,
     pub h: Option<f64>,
     pub timestamp: Option<String>,
+    /// Mã định danh lần đo (thuộc tính Guid) – dùng để không ghi trùng 1 lần đo
+    pub guid: Option<String>,
 }
 
 /// Kết quả lệnh 403; Err nếu máy báo lỗi hoặc XML hỏng.
@@ -91,8 +126,10 @@ pub fn parse_measure(xml: &str) -> Result<Measure, String> {
             _ => {}
         }
     }
-    let timestamp = doc.descendants().find(|n| n.has_tag_name("MeasureValue")).and_then(|n| n.attribute("TimeStamp")).map(String::from);
-    Ok(Measure { t, h, timestamp })
+    let mv = doc.descendants().find(|n| n.has_tag_name("MeasureValue"));
+    let timestamp = mv.and_then(|n| n.attribute("TimeStamp")).map(String::from);
+    let guid = mv.and_then(|n| n.attribute("Guid")).map(String::from);
+    Ok(Measure { t, h, timestamp, guid })
 }
 
 pub fn parse_serial(xml: &str) -> String {
@@ -130,7 +167,7 @@ impl InstrumentI {
         let online = Arc::new(AtomicBool::new(false));
         let (s2, o2, a2) = (stop.clone(), online.clone(), api.clone());
         let handle = std::thread::spawn(move || {
-            let mut sess = Session { api: a2, tx: events, stop: s2, online: o2, raw: Mutex::new(std::fs::OpenOptions::new().create(true).append(true).open(raw_log).ok()), ident: None, repaint: Box::new(repaint) };
+            let mut sess = Session { api: a2, tx: events, stop: s2, online: o2, raw: Mutex::new(std::fs::OpenOptions::new().create(true).append(true).open(raw_log).ok()), ident: None, last_guid: None, repaint: Box::new(repaint) };
             sess.run(&ip);
         });
         Self { stop, online, api, handle: Some(handle) }
@@ -176,6 +213,8 @@ struct Session {
     online: Arc<AtomicBool>,
     raw: Mutex<Option<std::fs::File>>,
     ident: Option<String>,
+    /// Guid của lần đo vừa ghi (chống ghi trùng)
+    last_guid: Option<String>,
     repaint: Box<dyn Fn() + Send>,
 }
 
@@ -184,7 +223,8 @@ impl Session {
         use std::io::Write;
         if let Ok(mut g) = self.raw.lock() {
             if let Some(f) = g.as_mut() {
-                let _ = writeln!(f, "{s}");
+                // thêm mốc thời gian (có mili giây) để biết trình tự và độ trễ giữa các sự kiện
+                let _ = writeln!(f, "[{}] {s}", chrono::Local::now().format("%H:%M:%S%.3f"));
             }
         }
     }
@@ -194,7 +234,8 @@ impl Session {
         (self.repaint)();
     }
 
-    fn command(&self, ident: &str, cmd: i32, params: &str) -> Result<String, String> {
+    /// Gửi 1 lệnh, trả về câu trả lời thô (không kiểm tra nội dung).
+    fn send_raw(&self, ident: &str, cmd: i32, params: &str) -> Result<String, String> {
         let xml = command_xml(cmd, params);
         self.log(&format!(">> {xml}"));
         match self.api.send_receive(ident, &xml) {
@@ -202,11 +243,54 @@ impl Session {
                 self.log(&format!("<< {r}"));
                 Ok(r)
             }
-            Err(rc) => Err(format!("BykCommunicationDLL Error: {rc}")),
+            Err(rc) => {
+                self.log(&format!("<< (lỗi DLL {rc})"));
+                Err(format!("BykCommunicationDLL Error: {rc}"))
+            }
         }
     }
 
+    /// Gửi lệnh và KIỂM TRA câu trả lời. Máy hết giờ (510) hoặc trả lời lệch nhịp (câu trả lời của lệnh cũ)
+    /// -> đồng bộ lại rồi gửi lại 1 lần. Lỗi khác -> Err.
+    fn command(&self, ident: &str, cmd: i32, params: &str) -> Result<String, String> {
+        let mut last = String::new();
+        for attempt in 0..2 {
+            let r = self.send_raw(ident, cmd, params)?;
+            match classify_reply(&r, cmd) {
+                Reply::Ok => return Ok(r),
+                Reply::Error(code, text) if code != ERR_TIMEOUT => return Err(format!("Máy báo lỗi {code}: {text}")),
+                Reply::Error(code, text) => last = format!("máy không trả lời kịp (lỗi {code}: {text})"),
+                Reply::Stale(id) => last = format!("nhận nhầm câu trả lời của lệnh {id} (lệch nhịp)"),
+            }
+            self.log(&format!("lệnh {cmd}: {last}"));
+            if attempt == 0 && !self.stop.load(Ordering::Relaxed) {
+                std::thread::sleep(RETRY_PAUSE);
+                self.resync(ident);
+            }
+        }
+        Err(format!("Lệnh {cmd}: {last}"))
+    }
+
+    /// Xả các câu trả lời trễ còn tồn: gửi lệnh vô hại 4 (đọc thông tin máy) cho tới khi nhận đúng câu trả lời của nó.
+    fn resync(&self, ident: &str) -> bool {
+        for _ in 0..4 {
+            if self.stop.load(Ordering::Relaxed) {
+                return false;
+            }
+            if let Ok(r) = self.send_raw(ident, CMD_DEVICE_INFO, "") {
+                if classify_reply(&r, CMD_DEVICE_INFO) == Reply::Ok {
+                    self.log("đồng bộ lại với máy: OK");
+                    return true;
+                }
+            }
+            std::thread::sleep(RETRY_PAUSE);
+        }
+        self.log("đồng bộ lại với máy: KHÔNG được");
+        false
+    }
+
     fn run(&mut self, ip: &str) {
+        self.log(&format!("=== Haze Gard {} – bắt đầu kết nối máy i ===", env!("CARGO_PKG_VERSION")));
         self.api.enable_tcpip();
         let ip = ip.trim();
         if !ip.is_empty() {
@@ -233,6 +317,7 @@ impl Session {
         }
         while !self.stop.load(Ordering::Relaxed) {
             let w = self.api.wait_event();
+            self.log(&format!("EVENT type={} ident={} code={} data({})={}", w.ev_type, w.ident, w.code, w.data.len(), w.data));
             if self.stop.load(Ordering::Relaxed) {
                 break;
             }
@@ -245,7 +330,7 @@ impl Session {
                         self.send(Event::Error("Máy i bị rút / mất kết nối.".into()));
                     }
                 }
-                EV_STATUS if self.ident.as_deref() == Some(w.ident.as_str()) => self.status(w.code),
+                EV_STATUS if self.ident.as_deref() == Some(w.ident.as_str()) => self.status(w.code, &w.data),
                 _ => std::thread::sleep(std::time::Duration::from_millis(50)),
             }
         }
@@ -264,19 +349,44 @@ impl Session {
         let serial = self.command(ident, CMD_DEVICE_INFO, "").map(|x| parse_serial(&x)).unwrap_or_default();
         self.ident = Some(ident.to_string());
         if let Err(e) = self.command(ident, CMD_START_ONLINE, START_ONLINE_PARAMS) {
-            self.send(Event::Error(e));
-            return;
+            // Lần trước tắt chương trình có thể máy chưa kịp thoát Online (lệnh 401 hết giờ):
+            // tắt Online rồi bật lại 1 lần.
+            self.log(&format!("bật Online lỗi: {e} -> thử tắt Online (401) rồi bật lại"));
+            let _ = self.command(ident, CMD_STOP_ONLINE, "");
+            if let Err(e2) = self.command(ident, CMD_START_ONLINE, START_ONLINE_PARAMS) {
+                self.send(Event::Error(format!(
+                    "Máy i không phản hồi lệnh bật Online ({e2}).\nTắt rồi bật lại máy haze-gard i (hoặc rút/cắm lại cáp USB), \
+                     sau đó mở lại chương trình. Kết quả đo lúc này có thể không đúng."
+                )));
+                return;
+            }
         }
         self.online.store(true, Ordering::Relaxed);
         self.send(Event::ConnectedI { serial, identifier: ident.to_string() });
     }
 
-    fn status(&mut self, code: i32) {
+    fn status(&mut self, code: i32, data: &str) {
         match code {
             ST_MEASURE_END => {
-                let id = self.ident.clone().unwrap_or_default();
-                match self.command(&id, CMD_READ_ONLINE, "").and_then(|x| parse_measure(&x)) {
-                    Ok(m) => self.send(Event::Result { t: m.t, h: m.h }),
+                // Giống phần mềm gốc (InstrumentHazeGard.InstrumentStatus): nếu sự kiện "đo xong" đã kèm
+                // kết quả thì dùng luôn, KHÔNG gửi lệnh 403. Chỉ khi sự kiện không kèm dữ liệu mới đọc bằng 403.
+                // (Gửi 403 khi máy đã đẩy kết quả làm máy i treo màn hình rồi đo lặp lại.)
+                let data = data.trim_matches(char::from(0)).trim();
+                let res = if !data.is_empty() {
+                    parse_measure(data)
+                } else {
+                    let id = self.ident.clone().unwrap_or_default();
+                    self.command(&id, CMD_READ_ONLINE, "").and_then(|x| parse_measure(&x))
+                };
+                match res {
+                    Ok(m) => {
+                        if m.guid.is_some() && m.guid == self.last_guid {
+                            self.log(&format!("bỏ qua kết quả trùng (Guid {})", m.guid.as_deref().unwrap_or("")));
+                            return;
+                        }
+                        self.last_guid = m.guid.clone();
+                        self.send(Event::Result { t: m.t, h: m.h })
+                    }
                     Err(e) => self.send(Event::Error(format!("Đọc kết quả lỗi: {e}"))),
                 }
             }
@@ -442,7 +552,7 @@ pub mod dll {
             let mut data = vec![0u8; 5125];
             unsafe { (self.wait)(7, &mut ev, ident.as_mut_ptr(), 60, &mut code, data.as_mut_ptr(), 5125, &mut dlen) };
             let end = ident.iter().position(|&b| b == 0).unwrap_or(ident.len());
-            WaitResult { ev_type: ev, ident: String::from_utf8_lossy(&ident[..end]).into_owned(), code }
+            WaitResult { ev_type: ev, ident: String::from_utf8_lossy(&ident[..end]).into_owned(), code, data: cut(&data, dlen) }
         }
         fn cancel_wait(&self) {
             unsafe { (self.cancel)() }
@@ -458,6 +568,7 @@ mod tests {
     use std::sync::{Condvar, Mutex};
     use std::time::Duration;
 
+    const MEAS2: &str = r#"<CommandResult><Data><MeasureValue Guid="y" TimeStamp="2026-11-11T10:01:00"><ScaleValue Id="500" Value="84.5"/><ScaleValue Id="501" Value="1.60"/></MeasureValue></Data></CommandResult>"#;
     const MEAS: &str = r#"<CommandResult><Data><MeasureValue Guid="x" TimeStamp="2026-11-11T10:00:00"><ScaleValue Id="500" Value="85.0"/><ScaleValue Id="501" Value="1.57"/><ScaleValue Id="506" Value="99.1"/></MeasureValue></Data></CommandResult>"#;
     const INFO: &str = r#"<CommandResult><Data><DataValueCollection><DataValue Name="Foo" Value="1"/><DataValue Name="SerialNumber" Value="2088061"/></DataValueCollection></Data></CommandResult>"#;
 
@@ -474,12 +585,13 @@ mod tests {
     /// Máy giả: ghi lại lệnh, bắn 1 sự kiện "đo xong", rồi chờ cancel.
     struct Fake {
         sent: Mutex<Vec<String>>,
-        fired: Mutex<bool>,
+        /// các sự kiện "đo xong" sẽ phát lần lượt: dữ liệu kèm theo ("" = không kèm)
+        script: Mutex<Vec<&'static str>>,
         cancel: (Mutex<bool>, Condvar),
     }
     impl Fake {
-        fn new() -> Arc<Self> {
-            Arc::new(Self { sent: Mutex::new(vec![]), fired: Mutex::new(false), cancel: (Mutex::new(false), Condvar::new()) })
+        fn new(script: Vec<&'static str>) -> Arc<Self> {
+            Arc::new(Self { sent: Mutex::new(vec![]), script: Mutex::new(script), cancel: (Mutex::new(false), Condvar::new()) })
         }
     }
     impl ByKApi for Fake {
@@ -504,19 +616,19 @@ mod tests {
             let id = xml.split("Id=\"").nth(1).unwrap().split('"').next().unwrap();
             Ok(match id {
                 "4" => INFO,
-                "403" => MEAS,
+                "403" => MEAS2,
                 _ => "<CommandResult/>",
             }
             .to_string())
         }
         fn wait_event(&self) -> WaitResult {
-            let mut f = self.fired.lock().unwrap();
-            if !*f {
-                *f = true;
-                std::thread::sleep(Duration::from_millis(100));
-                return WaitResult { ev_type: EV_STATUS, ident: "USB0".into(), code: ST_MEASURE_END };
+            let mut sc = self.script.lock().unwrap();
+            if !sc.is_empty() {
+                let data = sc.remove(0);
+                std::thread::sleep(Duration::from_millis(50));
+                return WaitResult { ev_type: EV_STATUS, ident: "USB0".into(), code: ST_MEASURE_END, data: data.into() };
             }
-            drop(f);
+            drop(sc);
             let (m, c) = &self.cancel;
             let mut g = m.lock().unwrap();
             while !*g {
@@ -530,9 +642,15 @@ mod tests {
         }
     }
 
+    fn ids(sent: &[String]) -> Vec<String> {
+        sent.iter().filter(|x| x.starts_with("<?xml")).map(|x| x.split("Id=\"").nth(1).unwrap().split('"').next().unwrap().to_string()).collect()
+    }
+
+    /// Phiên đầy đủ: (1) sự kiện kèm kết quả -> dùng luôn, KHÔNG gửi 403; (2) cùng kết quả lặp lại -> bỏ qua;
+    /// (3) sự kiện không kèm dữ liệu -> đọc bằng lệnh 403.
     #[test]
     fn full_session_with_fake_dll() {
-        let fake = Fake::new();
+        let fake = Fake::new(vec![MEAS, MEAS, ""]);
         let (tx, rx) = channel();
         let log = std::env::temp_dir().join(format!("hz_i_{}.log", std::process::id()));
         let mut inst = InstrumentI::start(fake.clone(), tx, log.clone(), String::new(), || {});
@@ -540,14 +658,85 @@ mod tests {
         assert!(matches!(&a, Event::ConnectedI { serial, identifier } if serial == "2088061" && identifier == "USB0"), "{a:?}");
         let b = rx.recv_timeout(Duration::from_secs(5)).unwrap();
         assert!(matches!(b, Event::Result { t: Some(t), h: Some(h) } if t == 85.0 && h == 1.57), "{b:?}");
+        let c = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(matches!(c, Event::Result { t: Some(t), h: Some(h) } if t == 84.5 && h == 1.60), "kết quả trùng phải bị bỏ qua: {c:?}");
+        assert!(rx.recv_timeout(Duration::from_millis(300)).is_err(), "không được có kết quả thừa");
         assert!(inst.is_online());
         Device::stop(&mut inst);
         let sent = fake.sent.lock().unwrap().clone();
-        let ids: Vec<&str> = sent.iter().filter(|x| x.starts_with("<?xml")).map(|x| x.split("Id=\"").nth(1).unwrap().split('"').next().unwrap()).collect();
-        assert_eq!(ids, vec!["4", "400", "403", "401"]);
+        assert_eq!(ids(&sent), vec!["4", "400", "403", "401"], "403 chỉ gửi cho sự kiện không kèm dữ liệu");
         assert!(sent[0].starts_with("init BykGardnerInstrumentUnits"));
         assert!(sent.iter().any(|x| x.contains("Name=\"Transmission\" Value=\"true\"") && x.contains("Name=\"Clarity\" Value=\"false\"")));
         assert_eq!(sent.last().unwrap(), "deinit");
+        let logtext = std::fs::read_to_string(&log).unwrap_or_default();
+        assert!(logtext.contains("bỏ qua kết quả trùng"), "{logtext}");
+        let _ = std::fs::remove_file(log);
+    }
+
+    /// Câu trả lời thật lấy từ hazegard_raw.log của máy i (2088061)
+    const TIMEOUT_510: &str = r#"<?xml version="1.0" encoding="utf-8" ?><CommandResult Id="3" SourceId="1" DestinationId="11"><Error Code="510">Timeout happened. Message could not be received in time.</Error></CommandResult>"#;
+    const OK_400: &str = r#"<?xml version="1.0" encoding="utf-8" ?><CommandResult Id="400" Name="OnlineStart"><Data><DataValueCollection><String Name="Result" Value="OK" /></DataValueCollection></Data></CommandResult>"#;
+    const OK_401: &str = r#"<?xml version="1.0" encoding="utf-8" ?><CommandResult Id="401" Name="OnlineEnd"><Data><DataValueCollection><String Name="Result" Value="OK" /></DataValueCollection></Data></CommandResult>"#;
+    const OK_4: &str = r#"<?xml version="1.0" encoding="utf-8" ?><CommandResult Id="4" Name="GetInstrumentInfo"><Data><DataValueCollection><String Name="SerialNumber" Value="2088061" /></DataValueCollection></Data></CommandResult>"#;
+
+    #[test]
+    fn reply_classification() {
+        assert_eq!(classify_reply(OK_400, 400), Reply::Ok);
+        assert_eq!(classify_reply(OK_400, 401), Reply::Stale(400));
+        assert!(matches!(classify_reply(TIMEOUT_510, 400), Reply::Error(c, _) if c == ERR_TIMEOUT));
+        assert_eq!(classify_reply("<CommandResult/>", 400), Reply::Ok);
+    }
+
+    /// Máy giả tái hiện sự cố 30/11: lệnh 400 hết giờ (510), câu trả lời của nó về trễ ở lệnh sau (lệch nhịp).
+    struct Laggy {
+        sent: Mutex<Vec<String>>,
+        late: Mutex<Vec<&'static str>>,
+        timed_out_once: Mutex<bool>,
+    }
+    impl ByKApi for Laggy {
+        fn enable_tcpip(&self) {}
+        fn set_ip_range(&self, _ip: [u8; 4]) {}
+        fn init(&self, _n: &str, _k: &str) -> i32 { 0 }
+        fn de_init(&self) {}
+        fn register_event(&self, _id: i32) {}
+        fn list_all(&self) -> Result<String, i32> { Ok(r#"<Instruments><Instrument Identifier="USB0"/></Instruments>"#.into()) }
+        fn init_connection(&self, _i: &str) -> i32 { 0 }
+        fn send_receive(&self, _i: &str, xml: &str) -> Result<String, i32> {
+            self.sent.lock().unwrap().push(xml.to_string());
+            let id = xml.split("Id=\"").nth(1).unwrap().split('"').next().unwrap();
+            let mut late = self.late.lock().unwrap();
+            if !late.is_empty() {
+                return Ok(late.remove(0).to_string()); // câu trả lời trễ của lệnh trước
+            }
+            let mut t = self.timed_out_once.lock().unwrap();
+            if id == "400" && !*t {
+                *t = true;
+                late.push(OK_400); // máy làm xong 400 nhưng trả lời quá giờ
+                return Ok(TIMEOUT_510.into());
+            }
+            Ok(match id { "4" => OK_4, "400" => OK_400, "401" => OK_401, _ => "<CommandResult/>" }.to_string())
+        }
+        fn wait_event(&self) -> WaitResult {
+            std::thread::sleep(Duration::from_millis(20));
+            WaitResult::default()
+        }
+        fn cancel_wait(&self) {}
+    }
+
+    #[test]
+    fn recovers_from_timeout_and_stale_reply() {
+        let api = Arc::new(Laggy { sent: Mutex::new(vec![]), late: Mutex::new(vec![]), timed_out_once: Mutex::new(false) });
+        let (tx, rx) = channel();
+        let log = std::env::temp_dir().join(format!("hz_lag_{}.log", std::process::id()));
+        let mut inst = InstrumentI::start(api.clone(), tx, log.clone(), String::new(), || {});
+        let a = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(matches!(&a, Event::ConnectedI { .. }), "phải kết nối được sau khi đồng bộ lại: {a:?}");
+        Device::stop(&mut inst);
+        let sent = api.sent.lock().unwrap().clone();
+        // 4, 400 (hết giờ) -> đồng bộ: 4 (nhận nhầm 400), 4 (đúng) -> gửi lại 400 -> ... -> 401 khi dừng
+        assert_eq!(ids(&sent), vec!["4", "400", "4", "4", "400", "401"]);
+        let text = std::fs::read_to_string(&log).unwrap_or_default();
+        assert!(text.contains("không trả lời kịp") && text.contains("đồng bộ lại với máy: OK"), "{text}");
         let _ = std::fs::remove_file(log);
     }
 
@@ -574,7 +763,7 @@ mod tests {
         assert_eq!(parse_serial(&r), "2088061");
         assert_eq!(api.send_receive("USB0", "bad").unwrap_err(), 5);
         let w = api.wait_event();
-        assert_eq!((w.ev_type, w.ident.as_str(), w.code), (EV_STATUS, "USB0", ST_MEASURE_END));
+        assert_eq!((w.ev_type, w.ident.as_str(), w.code, w.data.as_str()), (EV_STATUS, "USB0", ST_MEASURE_END, "<x/>"));
         api.de_init();
         let _ = std::fs::remove_dir_all(dir);
     }
@@ -604,7 +793,7 @@ int SendReceive(const char*i,const char*x,unsigned int len,unsigned char*buf,uns
   strcpy((char*)buf,s); *n=(int)strlen(s); return 0; }
 int waitForEventDataEx(int mask,int*ev,unsigned char*ident,unsigned int isz,int*code,unsigned char*data,unsigned int dsz,int*dlen);
 int waitForEventDataEx(int mask,int*ev,unsigned char*ident,unsigned int isz,int*code,unsigned char*data,unsigned int dsz,int*dlen){
-  if(mask!=7||isz!=60||dsz!=5125) return 9; *ev=4; strcpy((char*)ident,"USB0"); *code=-2147483236; *dlen=0; return 0; }
+  if(mask!=7||isz!=60||dsz!=5125) return 9; *ev=4; strcpy((char*)ident,"USB0"); *code=-2147483236; strcpy((char*)data,"<x/>"); *dlen=4; return 0; }
 void cancelWaitForEvent(void);
 void cancelWaitForEvent(void){}
 "#;
