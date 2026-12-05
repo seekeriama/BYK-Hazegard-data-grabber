@@ -8,6 +8,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
 
 pub const INIT_NAME: &str = "BykGardnerInstrumentUnits";
 pub const INIT_KEY: &str = "BYKUnits81!654";
@@ -39,6 +40,40 @@ const BUF: usize = 5 * 1024 * 1024;
 const RETRY_PAUSE: std::time::Duration = std::time::Duration::from_millis(1500);
 #[cfg(test)]
 const RETRY_PAUSE: std::time::Duration = std::time::Duration::from_millis(10);
+
+/// Canh chừng máy treo. Máy treo thì chính lúc đó máy không trả lời lệnh nào (lỗi 510) nhưng
+/// đóng/mở lại chương trình (giải phóng rồi khởi tạo lại DLL) thì máy chạy lại bình thường.
+/// Watchdog làm đúng việc đó tự động, không cần người đứng máy tắt chương trình.
+#[derive(Debug, Clone, Copy)]
+pub struct Watchdog {
+    /// Máy báo "đang đo" mà quá thời gian này chưa báo "đo xong" -> coi là treo (bình thường ~2,6 s)
+    pub busy_timeout: Duration,
+    /// Không có sự kiện nào trong khoảng này -> gửi lệnh vô hại 4 để kiểm tra máy còn trả lời không
+    pub heartbeat: Duration,
+    /// Nghỉ giữa lúc giải phóng DLL và khởi tạo lại
+    pub reconnect_pause: Duration,
+}
+
+impl Default for Watchdog {
+    fn default() -> Self {
+        Self { busy_timeout: Duration::from_secs(20), heartbeat: Duration::from_secs(60), reconnect_pause: Duration::from_secs(3) }
+    }
+}
+
+/// Việc mà luồng canh chừng nhờ luồng sự kiện làm (luồng sự kiện là luồng duy nhất gửi lệnh cho DLL)
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Action {
+    None,
+    Heartbeat,
+    Reset(&'static str),
+}
+
+struct Watch {
+    online: bool,
+    last_event: Instant,
+    busy_since: Option<Instant>,
+    action: Action,
+}
 
 /// Kết quả một lần chờ sự kiện
 #[derive(Debug, Clone, Default)]
@@ -153,6 +188,7 @@ pub struct InstrumentI {
     online: Arc<AtomicBool>,
     api: Arc<dyn ByKApi>,
     handle: Option<JoinHandle<()>>,
+    watchdog: Option<JoinHandle<()>>,
 }
 
 impl InstrumentI {
@@ -163,14 +199,59 @@ impl InstrumentI {
         ip: String,
         repaint: impl Fn() + Send + 'static,
     ) -> Self {
+        Self::start_with(api, events, raw_log, ip, repaint, Watchdog::default())
+    }
+
+    pub fn start_with(
+        api: Arc<dyn ByKApi>,
+        events: Sender<Event>,
+        raw_log: PathBuf,
+        ip: String,
+        repaint: impl Fn() + Send + 'static,
+        wd: Watchdog,
+    ) -> Self {
         let stop = Arc::new(AtomicBool::new(false));
         let online = Arc::new(AtomicBool::new(false));
-        let (s2, o2, a2) = (stop.clone(), online.clone(), api.clone());
+        let watch = Arc::new(Mutex::new(Watch { online: false, last_event: Instant::now(), busy_since: None, action: Action::None }));
+        let (s2, o2, a2, w2) = (stop.clone(), online.clone(), api.clone(), watch.clone());
         let handle = std::thread::spawn(move || {
-            let mut sess = Session { api: a2, tx: events, stop: s2, online: o2, raw: Mutex::new(std::fs::OpenOptions::new().create(true).append(true).open(raw_log).ok()), ident: None, last_guid: None, repaint: Box::new(repaint) };
+            let mut sess = Session {
+                api: a2,
+                tx: events,
+                stop: s2,
+                online: o2,
+                raw: Mutex::new(std::fs::OpenOptions::new().create(true).append(true).open(raw_log).ok()),
+                ident: None,
+                serial: String::new(),
+                last_guid: None,
+                repaint: Box::new(repaint),
+                watch: w2,
+                wd,
+            };
             sess.run(&ip);
         });
-        Self { stop, online, api, handle: Some(handle) }
+        // Luồng canh chừng: chỉ quan sát và đánh thức luồng sự kiện, không tự gọi DLL (trừ cancelWaitForEvent)
+        let (s3, a3, w3) = (stop.clone(), api.clone(), watch);
+        let watchdog = std::thread::spawn(move || {
+            let tick = (wd.busy_timeout.min(wd.heartbeat) / 10).max(Duration::from_millis(20)).min(Duration::from_secs(1));
+            while !s3.load(Ordering::Relaxed) {
+                std::thread::sleep(tick);
+                let mut w = w3.lock().unwrap();
+                if !w.online || w.action != Action::None {
+                    continue;
+                }
+                if w.busy_since.is_some_and(|t| t.elapsed() > wd.busy_timeout) {
+                    w.action = Action::Reset("máy báo đang đo nhưng không báo đo xong");
+                } else if w.last_event.elapsed() > wd.heartbeat {
+                    w.action = Action::Heartbeat;
+                } else {
+                    continue;
+                }
+                drop(w);
+                a3.cancel_wait();
+            }
+        });
+        Self { stop, online, api, handle: Some(handle), watchdog: Some(watchdog) }
     }
 
     /// Nạp BYKCommunication.dll thật cạnh chương trình rồi chạy. Lỗi -> gửi Event::Error.
@@ -197,6 +278,9 @@ impl Device for InstrumentI {
         if let Some(h) = self.handle.take() {
             let _ = h.join();
         }
+        if let Some(h) = self.watchdog.take() {
+            let _ = h.join();
+        }
     }
 }
 
@@ -213,9 +297,12 @@ struct Session {
     online: Arc<AtomicBool>,
     raw: Mutex<Option<std::fs::File>>,
     ident: Option<String>,
+    serial: String,
     /// Guid của lần đo vừa ghi (chống ghi trùng)
     last_guid: Option<String>,
     repaint: Box<dyn Fn() + Send>,
+    watch: Arc<Mutex<Watch>>,
+    wd: Watchdog,
 }
 
 impl Session {
@@ -289,19 +376,18 @@ impl Session {
         false
     }
 
-    fn run(&mut self, ip: &str) {
-        self.log(&format!("=== Haze Gard {} – bắt đầu kết nối máy i ===", env!("CARGO_PKG_VERSION")));
-        self.api.enable_tcpip();
-        let ip = ip.trim();
-        if !ip.is_empty() {
-            let parts: Vec<u8> = ip.split('.').filter_map(|x| x.parse().ok()).collect();
-            if parts.len() == 4 {
-                self.api.set_ip_range([parts[0], parts[1], parts[2], parts[3]]);
-            }
-        }
+    fn set_online(&self, on: bool) {
+        self.online.store(on, Ordering::Relaxed);
+        let mut w = self.watch.lock().unwrap();
+        w.online = on;
+        w.busy_since = None;
+        w.last_event = Instant::now();
+    }
+
+    /// Khởi tạo DLL và kết nối máy. false = DLL không khởi tạo được.
+    fn connect(&mut self) -> bool {
         if self.api.init(INIT_NAME, INIT_KEY) != 0 {
-            self.send(Event::Error("BykCommunication.dll đang được chương trình khác dùng (đóng Client_HazeGard.exe rồi thử lại).".into()));
-            return;
+            return false;
         }
         for id in EVENT_IDS {
             self.api.register_event(id);
@@ -315,30 +401,132 @@ impl Session {
             }
             Err(rc) => self.log(&format!("listAllInstruments lỗi {rc}")),
         }
+        true
+    }
+
+    /// Tắt Online (nếu được), giải phóng DLL.
+    fn disconnect(&mut self) {
+        if let (Some(id), true) = (self.ident.clone(), self.online.load(Ordering::Relaxed)) {
+            let _ = self.command(&id, CMD_STOP_ONLINE, "");
+        }
+        self.set_online(false);
+        self.ident = None;
+        self.api.de_init();
+    }
+
+    /// Giống đóng rồi mở lại chương trình: tắt Online, giải phóng DLL, khởi tạo lại, kết nối lại.
+    fn reconnect(&mut self, why: &str) {
+        self.log(&format!("!! máy i không phản hồi ({why}) -> tự kết nối lại"));
+        self.send(Event::Error(format!(
+            "Máy i không phản hồi ({why}). Đang tự kết nối lại... Lần đo đang dở (nếu có) cần đo lại."
+        )));
+        if let Some(id) = self.ident.clone() {
+            // gửi 1 lần, không thử lại: máy đang treo thì lệnh nào cũng hết giờ
+            let _ = self.send_raw(&id, CMD_STOP_ONLINE, "");
+        }
+        self.set_online(false);
+        self.ident = None;
+        self.api.de_init();
+        let mut n = 0u32;
+        while !self.stop.load(Ordering::Relaxed) {
+            std::thread::sleep(self.wd.reconnect_pause);
+            if self.stop.load(Ordering::Relaxed) {
+                return;
+            }
+            n += 1;
+            if n <= 3 || n % 20 == 0 {
+                self.log(&format!("kết nối lại lần {n}"));
+            }
+            if self.connect() && self.ident.is_some() && self.online.load(Ordering::Relaxed) {
+                return;
+            }
+            self.api.de_init();
+            if n == 3 {
+                self.send(Event::Error(
+                    "Chưa kết nối lại được máy i. Tắt rồi bật lại máy haze-gard i (hoặc rút/cắm lại cáp USB); \
+                     chương trình sẽ tự kết nối khi máy sẵn sàng."
+                        .into(),
+                ));
+            }
+        }
+    }
+
+    /// Máy còn trả lời không? Gửi lệnh vô hại 4, tối đa 2 lần.
+    fn heartbeat(&self) -> bool {
+        let Some(id) = self.ident.clone() else { return true };
+        for _ in 0..2 {
+            if let Ok(r) = self.send_raw(&id, CMD_DEVICE_INFO, "") {
+                if classify_reply(&r, CMD_DEVICE_INFO) == Reply::Ok {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    fn run(&mut self, ip: &str) {
+        self.log(&format!("=== Haze Gard {} – bắt đầu kết nối máy i ===", env!("CARGO_PKG_VERSION")));
+        self.api.enable_tcpip();
+        let ip = ip.trim();
+        if !ip.is_empty() {
+            let parts: Vec<u8> = ip.split('.').filter_map(|x| x.parse().ok()).collect();
+            if parts.len() == 4 {
+                self.api.set_ip_range([parts[0], parts[1], parts[2], parts[3]]);
+            }
+        }
+        if !self.connect() {
+            self.log("init DLL lỗi: DLL đang được chương trình khác dùng");
+            self.send(Event::Error(
+                "BykCommunication.dll đang được chương trình khác dùng: đóng Client_HazeGard.exe hoặc cửa sổ Haze Gard \
+                 đang mở khác rồi thử lại."
+                    .into(),
+            ));
+            return;
+        }
         while !self.stop.load(Ordering::Relaxed) {
             let w = self.api.wait_event();
             self.log(&format!("EVENT type={} ident={} code={} data({})={}", w.ev_type, w.ident, w.code, w.data.len(), w.data));
             if self.stop.load(Ordering::Relaxed) {
                 break;
             }
+            let action = {
+                let mut g = self.watch.lock().unwrap();
+                if w.ev_type != 0 {
+                    g.last_event = Instant::now();
+                }
+                std::mem::replace(&mut g.action, Action::None)
+            };
+            match action {
+                Action::Reset(why) => {
+                    self.reconnect(why);
+                    continue;
+                }
+                Action::Heartbeat => {
+                    self.log("kiểm tra máy (không có sự kiện một lúc)");
+                    if !self.heartbeat() {
+                        self.reconnect("không trả lời lệnh kiểm tra");
+                        continue;
+                    }
+                    self.watch.lock().unwrap().last_event = Instant::now();
+                }
+                Action::None => {}
+            }
             match w.ev_type {
                 EV_ADD => self.add(&w.ident),
                 EV_REMOVE => {
                     if self.ident.as_deref() == Some(w.ident.as_str()) {
-                        self.online.store(false, Ordering::Relaxed);
+                        self.set_online(false);
                         self.ident = None;
                         self.send(Event::Error("Máy i bị rút / mất kết nối.".into()));
                     }
                 }
                 EV_STATUS if self.ident.as_deref() == Some(w.ident.as_str()) => self.status(w.code, &w.data),
+                0 => {}
                 _ => std::thread::sleep(std::time::Duration::from_millis(50)),
             }
         }
         // thoát: tắt online mode, giải phóng DLL
-        if let (Some(id), true) = (self.ident.clone(), self.online.load(Ordering::Relaxed)) {
-            let _ = self.command(&id, CMD_STOP_ONLINE, "");
-        }
-        self.api.de_init();
+        self.disconnect();
     }
 
     fn add(&mut self, ident: &str) {
@@ -361,11 +549,20 @@ impl Session {
                 return;
             }
         }
-        self.online.store(true, Ordering::Relaxed);
+        self.set_online(true);
+        self.serial = serial.clone();
         self.send(Event::ConnectedI { serial, identifier: ident.to_string() });
     }
 
     fn status(&mut self, code: i32, data: &str) {
+        {
+            let mut w = self.watch.lock().unwrap();
+            if code == ST_BUSY {
+                w.busy_since.get_or_insert_with(Instant::now);
+            } else if code == ST_MEASURE_END || code == ST_ONLINE_END {
+                w.busy_since = None;
+            }
+        }
         match code {
             ST_MEASURE_END => {
                 // Giống phần mềm gốc (InstrumentHazeGard.InstrumentStatus): nếu sự kiện "đo xong" đã kèm
@@ -390,7 +587,19 @@ impl Session {
                     Err(e) => self.send(Event::Error(format!("Đọc kết quả lỗi: {e}"))),
                 }
             }
-            ST_ONLINE_END => self.online.store(false, Ordering::Relaxed),
+            ST_ONLINE_END => {
+                self.set_online(false);
+                self.send(Event::Error("Máy i đã thoát chế độ Online (có thể do thao tác trên máy). Đang bật lại...".into()));
+                let id = self.ident.clone().unwrap_or_default();
+                match self.command(&id, CMD_START_ONLINE, START_ONLINE_PARAMS) {
+                    Ok(_) => {
+                        self.set_online(true);
+                        self.log("bật lại Online: OK");
+                        self.send(Event::ConnectedI { serial: self.serial.clone(), identifier: id });
+                    }
+                    Err(e) => self.reconnect(&format!("không bật lại được Online: {e}")),
+                }
+            }
             ST_PORT_CLARITY => self.send(Event::PortSwitch),
             _ => {}
         }
@@ -740,6 +949,149 @@ mod tests {
         let _ = std::fs::remove_file(log);
     }
 
+    /// Máy giả cho watchdog: phát các sự kiện trong kịch bản rồi chặn tới khi bị cancel_wait (như DLL thật).
+    struct Hangy {
+        sent: Mutex<Vec<String>>,
+        script: Mutex<Vec<i32>>,
+        inits: Mutex<u32>,
+        /// lệnh 4 trả lỗi 510 cho tới lần init kế tiếp (giả lập máy treo)
+        fail4: Mutex<bool>,
+        fail4_after_connect: bool,
+        cancels: (Mutex<u64>, Condvar),
+    }
+    impl Hangy {
+        fn new(script: Vec<i32>, fail4_after_connect: bool) -> Arc<Self> {
+            Arc::new(Self { sent: Mutex::new(vec![]), script: Mutex::new(script), inits: Mutex::new(0), fail4: Mutex::new(false), fail4_after_connect, cancels: (Mutex::new(0), Condvar::new()) })
+        }
+    }
+    impl ByKApi for Hangy {
+        fn enable_tcpip(&self) {}
+        fn set_ip_range(&self, _ip: [u8; 4]) {}
+        fn init(&self, _n: &str, _k: &str) -> i32 {
+            *self.inits.lock().unwrap() += 1;
+            *self.fail4.lock().unwrap() = false;
+            self.sent.lock().unwrap().push("init".into());
+            0
+        }
+        fn de_init(&self) { self.sent.lock().unwrap().push("deinit".into()); }
+        fn register_event(&self, _id: i32) {}
+        fn list_all(&self) -> Result<String, i32> { Ok(r#"<Instruments><Instrument Identifier="USB0"/></Instruments>"#.into()) }
+        fn init_connection(&self, _i: &str) -> i32 { 0 }
+        fn send_receive(&self, _i: &str, xml: &str) -> Result<String, i32> {
+            self.sent.lock().unwrap().push(xml.to_string());
+            let id = xml.split("Id=\"").nth(1).unwrap().split('"').next().unwrap();
+            let mut f = self.fail4.lock().unwrap();
+            let r = match id {
+                "4" if *f => TIMEOUT_510,
+                "4" => OK_4,
+                "400" => {
+                    if self.fail4_after_connect { *f = true; }
+                    OK_400
+                }
+                "401" if *f => TIMEOUT_510,
+                "401" => OK_401,
+                "403" => MEAS2,
+                _ => "<CommandResult/>",
+            };
+            Ok(r.to_string())
+        }
+        fn wait_event(&self) -> WaitResult {
+            if let Some(code) = { let mut sc = self.script.lock().unwrap(); if sc.is_empty() { None } else { Some(sc.remove(0)) } } {
+                std::thread::sleep(Duration::from_millis(20));
+                return WaitResult { ev_type: EV_STATUS, ident: "USB0".into(), code, data: String::new() };
+            }
+            let (m, c) = &self.cancels;
+            let mut g = m.lock().unwrap();
+            let start = *g;
+            while *g == start {
+                g = c.wait_timeout(g, Duration::from_secs(5)).unwrap().0;
+            }
+            WaitResult::default()
+        }
+        fn cancel_wait(&self) {
+            *self.cancels.0.lock().unwrap() += 1;
+            self.cancels.1.notify_all();
+        }
+    }
+
+    const FAST: Watchdog = Watchdog { busy_timeout: Duration::from_millis(200), heartbeat: Duration::from_millis(300), reconnect_pause: Duration::from_millis(20) };
+
+    fn collect(rx: &std::sync::mpsc::Receiver<Event>, ms: u64) -> Vec<Event> {
+        let end = std::time::Instant::now() + Duration::from_millis(ms);
+        let mut v = vec![];
+        while let Some(left) = end.checked_duration_since(std::time::Instant::now()) {
+            match rx.recv_timeout(left) { Ok(e) => v.push(e), Err(_) => break }
+        }
+        v
+    }
+
+    /// Sự cố 04/12 20:35: máy báo "đang đo" rồi im luôn -> tự kết nối lại (như đóng/mở chương trình).
+    #[test]
+    fn watchdog_reconnects_when_measurement_never_finishes() {
+        let api = Hangy::new(vec![ST_BUSY], false);
+        let (tx, rx) = channel();
+        let log = std::env::temp_dir().join(format!("hz_wd1_{}.log", std::process::id()));
+        let wd = Watchdog { heartbeat: Duration::from_secs(60), ..FAST };
+        let mut inst = InstrumentI::start_with(api.clone(), tx, log.clone(), String::new(), || {}, wd);
+        let ev = collect(&rx, 1200);
+        Device::stop(&mut inst);
+        let connected = ev.iter().filter(|e| matches!(e, Event::ConnectedI { .. })).count();
+        assert_eq!(connected, 2, "{ev:?}");
+        assert!(ev.iter().any(|e| matches!(e, Event::Error(m) if m.contains("không báo đo xong"))), "{ev:?}");
+        assert_eq!(*api.inits.lock().unwrap(), 2);
+        let sent = api.sent.lock().unwrap().clone();
+        assert_eq!(sent.iter().filter(|x| *x == "deinit").count(), 2, "{sent:?}");
+        let _ = std::fs::remove_file(log);
+    }
+
+    /// Sự cố 04/12 07:37: bật Online được nhưng sau đó máy im, không trả lời lệnh -> kiểm tra định kỳ phát hiện, kết nối lại.
+    #[test]
+    fn watchdog_heartbeat_detects_silent_instrument() {
+        let api = Hangy::new(vec![], true);
+        let (tx, rx) = channel();
+        let log = std::env::temp_dir().join(format!("hz_wd2_{}.log", std::process::id()));
+        let mut inst = InstrumentI::start_with(api.clone(), tx, log.clone(), String::new(), || {}, FAST);
+        let ev = collect(&rx, 1000);
+        Device::stop(&mut inst);
+        assert!(ev.iter().filter(|e| matches!(e, Event::ConnectedI { .. })).count() >= 2, "{ev:?}");
+        assert!(ev.iter().any(|e| matches!(e, Event::Error(m) if m.contains("không trả lời lệnh kiểm tra"))), "{ev:?}");
+        let _ = std::fs::remove_file(log);
+    }
+
+    /// Máy khỏe: kiểm tra định kỳ chỉ gửi lệnh 4, không kết nối lại, không báo lỗi.
+    #[test]
+    fn watchdog_heartbeat_quiet_when_instrument_ok() {
+        let api = Hangy::new(vec![ST_PORT_HAZE, ST_BUSY, ST_MEASURE_END, ST_PORT_HAZE], false);
+        let (tx, rx) = channel();
+        let log = std::env::temp_dir().join(format!("hz_wd3_{}.log", std::process::id()));
+        let mut inst = InstrumentI::start_with(api.clone(), tx, log.clone(), String::new(), || {}, FAST);
+        let ev = collect(&rx, 1000);
+        Device::stop(&mut inst);
+        assert_eq!(ev.iter().filter(|e| matches!(e, Event::ConnectedI { .. })).count(), 1, "{ev:?}");
+        assert!(!ev.iter().any(|e| matches!(e, Event::Error(_))), "{ev:?}");
+        assert!(ev.iter().any(|e| matches!(e, Event::Result { .. })), "{ev:?}");
+        let sent = api.sent.lock().unwrap().clone();
+        assert!(ids(&sent).iter().filter(|x| *x == "4").count() >= 2, "phải có lệnh kiểm tra: {sent:?}");
+        assert_eq!(*api.inits.lock().unwrap(), 1);
+        let _ = std::fs::remove_file(log);
+    }
+
+    /// Máy tự thoát Online -> tự bật lại (trước đây người đứng máy phải đóng/mở chương trình).
+    #[test]
+    fn online_end_turns_online_back_on() {
+        let api = Hangy::new(vec![ST_ONLINE_END], false);
+        let (tx, rx) = channel();
+        let log = std::env::temp_dir().join(format!("hz_wd4_{}.log", std::process::id()));
+        let wd = Watchdog { heartbeat: Duration::from_secs(60), ..FAST };
+        let mut inst = InstrumentI::start_with(api.clone(), tx, log.clone(), String::new(), || {}, wd);
+        let _ = collect(&rx, 400);
+        assert!(inst.is_online());
+        Device::stop(&mut inst);
+        let sent = api.sent.lock().unwrap().clone();
+        assert_eq!(ids(&sent), vec!["4", "400", "400", "401"], "{sent:?}");
+        let _ = std::fs::remove_file(log);
+    }
+
     /// Thử marshalling của DllApi thật bằng thư viện giả biên dịch bằng gcc (chỉ Linux, cần gcc).
     #[cfg(target_os = "linux")]
     #[test]
@@ -752,7 +1104,6 @@ mod tests {
         let ok = std::process::Command::new("gcc").args(["-shared", "-fPIC", "-o"]).arg(&so).arg(&c).status().map(|s| s.success()).unwrap_or(false);
         if !ok {
             panic!("gcc không biên dịch được thư viện giả");
-            return;
         }
         let api = dll::DllApi::load_path(&so, false).unwrap();
         api.enable_tcpip();
