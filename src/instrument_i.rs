@@ -181,6 +181,8 @@ pub struct InstrumentI {
 
 /// Mã đánh thức nội bộ (không phải sự kiện của DLL)
 const WAKE: i32 = -1;
+const CAL_START: i32 = -2;
+const CAL_END: i32 = -3;
 
 impl InstrumentI {
     pub fn start(api: Arc<dyn ByKApi>, events: Sender<Event>, raw_log: PathBuf, ip: String, repaint: impl Fn() + Send + 'static) -> Self {
@@ -257,6 +259,10 @@ impl Device for InstrumentI {
     }
     fn close_for_exit(&mut self) {
         self.finish(true);
+    }
+    fn set_calibration(&mut self, on: bool) -> bool {
+        let _ = self.wake.send(WaitResult { ev_type: if on { CAL_START } else { CAL_END }, ..Default::default() });
+        true
     }
 }
 
@@ -457,6 +463,43 @@ impl Session {
         }
     }
 
+    /// Người dùng bấm "Calibration": tắt Online để mở khoá bàn phím máy, GIỮ kết nối DLL
+    /// (không đóng chương trình -> không phải giải phóng/khởi tạo lại DLL mỗi 2 giờ).
+    fn calibration_start(&mut self) {
+        self.log("người dùng: calibration -> tắt Online");
+        let end = Instant::now() + Duration::from_secs(5);
+        while self.last_status == ST_BUSY && Instant::now() < end {
+            if let Ok(w) = self.ev_rx.recv_timeout(Duration::from_millis(200)) {
+                self.handle_event(w);
+            }
+        }
+        if let (true, Some(id)) = (self.online.load(Ordering::Relaxed), self.ident.clone()) {
+            if let Err(e) = self.command(&id, CMD_STOP_ONLINE, "") {
+                self.log(&format!("tắt Online lỗi: {e}"));
+            }
+        }
+        self.set_online(false);
+        self.send(Event::Paused("Đã tắt Online: tiến hành calibration trên máy. Calibration xong và máy về màn hình chính thì bấm \"Xong calibration\".".into()));
+    }
+
+    /// Người dùng bấm "Xong calibration": bật lại Online.
+    fn calibration_end(&mut self) {
+        let Some(id) = self.ident.clone() else {
+            self.reconnect("chưa có máy sau calibration");
+            return;
+        };
+        self.log("người dùng: xong calibration -> bật Online");
+        std::thread::sleep(START_DELAY);
+        self.last_status = 0;
+        match self.command(&id, CMD_START_ONLINE, START_ONLINE_PARAMS) {
+            Ok(_) => {
+                self.set_online(true);
+                self.send(Event::ConnectedI { serial: self.serial.clone(), identifier: id });
+            }
+            Err(e) => self.reconnect(&format!("không bật lại được Online: {e}")),
+        }
+    }
+
     /// Giống đóng rồi mở lại chương trình: tắt Online, giải phóng DLL, khởi tạo lại, kết nối lại.
     fn reconnect(&mut self, why: &str) {
         self.log(&format!("!! máy i không phản hồi ({why}) -> tự kết nối lại"));
@@ -528,6 +571,14 @@ impl Session {
         while !self.stop.load(Ordering::Relaxed) {
             match self.ev_rx.recv_timeout(tick) {
                 Ok(w) if w.ev_type == WAKE => continue,
+                Ok(w) if w.ev_type == CAL_START => {
+                    self.calibration_start();
+                    continue;
+                }
+                Ok(w) if w.ev_type == CAL_END => {
+                    self.calibration_end();
+                    continue;
+                }
                 Ok(w) => self.handle_event(w),
                 Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
                 Err(_) => break,
@@ -636,18 +687,12 @@ impl Session {
                 }
             }
             ST_ONLINE_END => {
+                // Máy tự ra khỏi Online (thường do người đứng máy vào menu calibration trên máy).
+                // KHÔNG tự bật lại (sẽ khoá bàn phím giữa lúc calibration) — chờ người dùng bấm "Xong calibration".
                 self.set_online(false);
-                self.send(Event::Error("Máy i đã thoát chế độ Online (có thể do thao tác trên máy). Đang bật lại...".into()));
-                let id = self.ident.clone().unwrap_or_default();
-                std::thread::sleep(START_DELAY);
-                match self.command(&id, CMD_START_ONLINE, START_ONLINE_PARAMS) {
-                    Ok(_) => {
-                        self.set_online(true);
-                        self.log("bật lại Online: OK");
-                        self.send(Event::ConnectedI { serial: self.serial.clone(), identifier: id });
-                    }
-                    Err(e) => self.reconnect(&format!("không bật lại được Online: {e}")),
-                }
+                self.send(Event::Paused(
+                    "Máy i đã thoát chế độ Online (calibration / thao tác trên máy). Xong thì bấm \"Xong calibration\" để đo tiếp.".into(),
+                ));
             }
             ST_PORT_CLARITY => self.send(Event::PortSwitch),
             _ => {}
@@ -1138,19 +1183,33 @@ mod tests {
         let _ = std::fs::remove_file(log);
     }
 
-    /// Máy tự thoát Online -> tự bật lại (trước đây người đứng máy phải đóng/mở chương trình).
+    /// Máy thoát Online (calibration) -> tạm dừng, không tự bật lại; "Xong calibration" -> bật lại.
     #[test]
-    fn online_end_turns_online_back_on() {
-        let api = Hangy::new(vec![ST_ONLINE_END], false);
+    fn calibration_pause_and_resume() {
+        let api = Hangy::new(vec![ST_PORT_HAZE, ST_ONLINE_END], false);
         let (tx, rx) = channel();
-        let log = std::env::temp_dir().join(format!("hz_wd4_{}.log", std::process::id()));
-        let wd = Watchdog { heartbeat: Duration::from_secs(60), ..FAST };
+        let log = std::env::temp_dir().join(format!("hz_cal_{}.log", std::process::id()));
+        let wd = Watchdog { heartbeat: Duration::from_millis(150), ..FAST };
         let mut inst = InstrumentI::start_with(api.clone(), tx, log.clone(), String::new(), || {}, wd);
-        let _ = collect(&rx, 400);
+        let ev = collect(&rx, 500);
+        assert!(ev.iter().any(|e| matches!(e, Event::Paused(_))), "{ev:?}");
+        assert!(!inst.is_online());
+        // đang calibration: không gửi lệnh bật Online, không kiểm tra định kỳ, không kết nối lại
+        assert_eq!(ids(&api.sent.lock().unwrap()), vec!["4", "400"]);
+        assert!(inst.set_calibration(false));
+        let ev = collect(&rx, 300);
+        assert!(ev.iter().any(|e| matches!(e, Event::ConnectedI { .. })), "{ev:?}");
         assert!(inst.is_online());
+        // bấm "Calibration" từ chương trình: gửi 401, tạm dừng
+        assert!(inst.set_calibration(true));
+        let ev = collect(&rx, 300);
+        assert!(ev.iter().any(|e| matches!(e, Event::Paused(_))), "{ev:?}");
         Device::stop(&mut inst);
         let sent = api.sent.lock().unwrap().clone();
-        assert_eq!(ids(&sent), vec!["4", "400", "400"], "{sent:?}");
+        // (lệnh 4 sau khi bật lại là kiểm tra định kỳ bình thường)
+        let main: Vec<String> = ids(&sent).into_iter().skip(1).filter(|x| x != "4").collect();
+        assert_eq!(main, vec!["400", "400", "401"], "{sent:?}");
+        assert_eq!(*api.inits.lock().unwrap(), 1, "không khởi tạo lại DLL");
         let _ = std::fs::remove_file(log);
     }
 

@@ -77,6 +77,8 @@ pub struct HazeGardApp {
     events_rx: Receiver<Event>,
     inst: Option<Box<dyn Device>>,
     connected: bool,
+    /// đang tạm dừng để calibration trên máy
+    calibrating: bool,
 
     address: String,
     serial: String,
@@ -187,6 +189,7 @@ impl HazeGardApp {
             events_rx,
             inst: None,
             connected: false,
+            calibrating: false,
             address: String::new(),
             serial: String::new(),
             device: String::new(),
@@ -264,6 +267,31 @@ impl HazeGardApp {
         }
     }
 
+    /// Nút Calibration: tạm ra khỏi Online (máy i: giữ kết nối; máy plus: ngắt rồi kết nối lại).
+    fn toggle_calibration(&mut self) {
+        let on = !self.calibrating;
+        let handled = self.inst.as_mut().is_some_and(|i| i.set_calibration(on));
+        if handled {
+            if !on {
+                self.set_status("đang bật Online ...", Kind::Warn);
+                self.calibrating = false;
+            }
+            return; // máy i báo lại bằng Event::Paused / ConnectedI
+        }
+        if on {
+            if let Some(mut i) = self.inst.take() {
+                i.stop();
+            }
+            self.connected = false;
+            self.calibrating = true;
+            self.write_log("Đã ngắt kết nối: tiến hành calibration trên máy. Xong thì bấm \"Xong calibration\".\n\n", Kind::Warn);
+            self.set_status("calibration", Kind::Warn);
+        } else {
+            self.calibrating = false;
+            self.start_connection();
+        }
+    }
+
     // ---------- kết nối ----------
     fn start_connection(&mut self) {
         if let Some(mut i) = self.inst.take() {
@@ -304,6 +332,7 @@ impl HazeGardApp {
 
     fn on_connected_i(&mut self, serial: String, identifier: String) {
         self.connected = true;
+        self.calibrating = false;
         self.address = identifier;
         self.serial = serial;
         self.device = "haze-gard i".into();
@@ -451,6 +480,11 @@ impl HazeGardApp {
                 Event::ConnectedI { serial, identifier } => self.on_connected_i(serial, identifier),
                 Event::Result { t, h } => self.on_result(t, h),
                 Event::PortSwitch => self.set_status("port clarity", Kind::Warn),
+                Event::Paused(msg) => {
+                    self.calibrating = true;
+                    self.write_log(&format!("{msg}\n\n"), Kind::Warn);
+                    self.set_status("calibration", Kind::Warn);
+                }
                 Event::Error(e) => {
                     self.connected = false;
                     self.write_log(&format!("{e}\n"), Kind::Err);
@@ -729,15 +763,23 @@ impl HazeGardApp {
 
         ui.add_space(6.0);
         ui.horizontal(|ui| {
-            ui.add_space(40.0);
-            if ui.add(egui::Button::new("Exit").min_size(Vec2::new(80.0, 26.0))).clicked() {
+            ui.add_space(12.0);
+            if ui.add(egui::Button::new("Exit").min_size(Vec2::new(70.0, 26.0))).clicked() {
                 self.ctx.send_viewport_cmd(egui::ViewportCommand::Close);
             }
-            ui.add_space(10.0);
+            ui.add_space(6.0);
             let (txt, kind) = self.status.clone();
-            ui.add_sized([150.0, 26.0], egui::Label::new(RichText::new(txt).strong().size(16.0).color(kind.color(Color32::BLACK))));
-            if ui.add(egui::Button::new("Clear").min_size(Vec2::new(90.0, 26.0))).clicked() {
+            ui.add_sized([140.0, 26.0], egui::Label::new(RichText::new(txt).strong().size(16.0).color(kind.color(Color32::BLACK))));
+            if ui.add(egui::Button::new("Clear").min_size(Vec2::new(70.0, 26.0))).clicked() {
                 self.clear();
+            }
+            let label = if self.calibrating { "Xong calibration" } else { "Calibration" };
+            if ui
+                .add(egui::Button::new(label).min_size(Vec2::new(120.0, 26.0)))
+                .on_hover_text("Tạm tắt Online để calibration trên máy, không cần thoát chương trình")
+                .clicked()
+            {
+                self.toggle_calibration();
             }
         });
     }
