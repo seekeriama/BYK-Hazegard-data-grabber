@@ -28,7 +28,12 @@ pub trait Device {
     fn is_online(&self) -> bool;
     /// Gửi lệnh đo từ PC (chỉ máy plus; máy i đo trực tiếp trên máy)
     fn operate(&self);
+    /// Dừng hẳn (dùng khi kết nối lại / đổi cài đặt)
     fn stop(&mut self);
+    /// Dừng khi thoát chương trình (máy i: làm giống phần mềm cũ của NSG)
+    fn close_for_exit(&mut self) {
+        self.stop();
+    }
 }
 
 impl Device for Instrument {

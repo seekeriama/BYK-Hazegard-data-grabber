@@ -949,7 +949,7 @@ impl eframe::App for HazeGardApp {
 
     fn on_exit(&mut self) {
         if let Some(mut i) = self.inst.take() {
-            i.stop();
+            i.close_for_exit();
         }
     }
 }

@@ -60,21 +60,6 @@ impl Default for Watchdog {
     }
 }
 
-/// Việc mà luồng canh chừng nhờ luồng sự kiện làm (luồng sự kiện là luồng duy nhất gửi lệnh cho DLL)
-#[derive(Debug, Clone, Copy, PartialEq)]
-enum Action {
-    None,
-    Heartbeat,
-    Reset(&'static str),
-}
-
-struct Watch {
-    online: bool,
-    last_event: Instant,
-    busy_since: Option<Instant>,
-    action: Action,
-}
-
 /// Kết quả một lần chờ sự kiện
 #[derive(Debug, Clone, Default)]
 pub struct WaitResult {
@@ -93,6 +78,7 @@ pub trait ByKApi: Send + Sync {
     fn register_event(&self, id: i32);
     fn list_all(&self) -> Result<String, i32>;
     fn init_connection(&self, ident: &str) -> i32;
+    fn deinit_connection(&self, ident: &str) -> i32;
     fn send_receive(&self, ident: &str, xml: &str) -> Result<String, i32>;
     /// Chặn cho tới khi có sự kiện (hoặc bị cancel_wait)
     fn wait_event(&self) -> WaitResult;
@@ -185,20 +171,19 @@ pub fn parse_identifiers(xml: &str) -> Vec<String> {
 // ---------------------------------------------------------------------------------------------
 pub struct InstrumentI {
     stop: Arc<AtomicBool>,
+    /// đóng kiểu phần mềm cũ: 401 rồi thoát, không giải phóng DLL
+    exiting: Arc<AtomicBool>,
     online: Arc<AtomicBool>,
-    api: Arc<dyn ByKApi>,
+    /// để đánh thức luồng phiên khi dừng
+    wake: Sender<WaitResult>,
     handle: Option<JoinHandle<()>>,
-    watchdog: Option<JoinHandle<()>>,
 }
 
+/// Mã đánh thức nội bộ (không phải sự kiện của DLL)
+const WAKE: i32 = -1;
+
 impl InstrumentI {
-    pub fn start(
-        api: Arc<dyn ByKApi>,
-        events: Sender<Event>,
-        raw_log: PathBuf,
-        ip: String,
-        repaint: impl Fn() + Send + 'static,
-    ) -> Self {
+    pub fn start(api: Arc<dyn ByKApi>, events: Sender<Event>, raw_log: PathBuf, ip: String, repaint: impl Fn() + Send + 'static) -> Self {
         Self::start_with(api, events, raw_log, ip, repaint, Watchdog::default())
     }
 
@@ -211,47 +196,33 @@ impl InstrumentI {
         wd: Watchdog,
     ) -> Self {
         let stop = Arc::new(AtomicBool::new(false));
+        let exiting = Arc::new(AtomicBool::new(false));
         let online = Arc::new(AtomicBool::new(false));
-        let watch = Arc::new(Mutex::new(Watch { online: false, last_event: Instant::now(), busy_since: None, action: Action::None }));
-        let (s2, o2, a2, w2) = (stop.clone(), online.clone(), api.clone(), watch.clone());
+        let (wake, ev_rx) = std::sync::mpsc::channel();
+        let (s2, e2, o2, w2) = (stop.clone(), exiting.clone(), online.clone(), wake.clone());
         let handle = std::thread::spawn(move || {
             let mut sess = Session {
-                api: a2,
+                api,
                 tx: events,
                 stop: s2,
+                exiting: e2,
                 online: o2,
                 raw: Mutex::new(std::fs::OpenOptions::new().create(true).append(true).open(raw_log).ok()),
                 ident: None,
                 serial: String::new(),
                 last_guid: None,
                 repaint: Box::new(repaint),
-                watch: w2,
                 wd,
+                ev_tx: w2,
+                ev_rx,
+                reader: None,
+                last_status: 0,
+                busy_since: None,
+                last_event: Instant::now(),
             };
             sess.run(&ip);
         });
-        // Luồng canh chừng: chỉ quan sát và đánh thức luồng sự kiện, không tự gọi DLL (trừ cancelWaitForEvent)
-        let (s3, a3, w3) = (stop.clone(), api.clone(), watch);
-        let watchdog = std::thread::spawn(move || {
-            let tick = (wd.busy_timeout.min(wd.heartbeat) / 10).max(Duration::from_millis(20)).min(Duration::from_secs(1));
-            while !s3.load(Ordering::Relaxed) {
-                std::thread::sleep(tick);
-                let mut w = w3.lock().unwrap();
-                if !w.online || w.action != Action::None {
-                    continue;
-                }
-                if w.busy_since.is_some_and(|t| t.elapsed() > wd.busy_timeout) {
-                    w.action = Action::Reset("máy báo đang đo nhưng không báo đo xong");
-                } else if w.last_event.elapsed() > wd.heartbeat {
-                    w.action = Action::Heartbeat;
-                } else {
-                    continue;
-                }
-                drop(w);
-                a3.cancel_wait();
-            }
-        });
-        Self { stop, online, api, handle: Some(handle), watchdog: Some(watchdog) }
+        Self { stop, exiting, online, wake, handle: Some(handle) }
     }
 
     /// Nạp BYKCommunication.dll thật cạnh chương trình rồi chạy. Lỗi -> gửi Event::Error.
@@ -265,6 +236,15 @@ impl InstrumentI {
             }
         }
     }
+
+    fn finish(&mut self, exiting: bool) {
+        if let Some(h) = self.handle.take() {
+            self.exiting.store(exiting, Ordering::Relaxed);
+            self.stop.store(true, Ordering::Relaxed);
+            let _ = self.wake.send(WaitResult { ev_type: WAKE, ..Default::default() });
+            let _ = h.join();
+        }
+    }
 }
 
 impl Device for InstrumentI {
@@ -273,27 +253,31 @@ impl Device for InstrumentI {
     }
     fn operate(&self) {}
     fn stop(&mut self) {
-        self.stop.store(true, Ordering::Relaxed);
-        self.api.cancel_wait();
-        if let Some(h) = self.handle.take() {
-            let _ = h.join();
-        }
-        if let Some(h) = self.watchdog.take() {
-            let _ = h.join();
-        }
+        self.finish(false);
+    }
+    fn close_for_exit(&mut self) {
+        self.finish(true);
     }
 }
 
 impl Drop for InstrumentI {
     fn drop(&mut self) {
-        Device::stop(self);
+        self.finish(false);
     }
+}
+
+/// Luồng đọc sự kiện: chỉ gọi waitForEventDataEx rồi chuyển sự kiện sang luồng phiên.
+/// Giống phần mềm cũ của NSG: luồng này chạy song song, lệnh được gửi từ luồng khác.
+struct Reader {
+    quit: Arc<AtomicBool>,
+    handle: JoinHandle<()>,
 }
 
 struct Session {
     api: Arc<dyn ByKApi>,
     tx: Sender<Event>,
     stop: Arc<AtomicBool>,
+    exiting: Arc<AtomicBool>,
     online: Arc<AtomicBool>,
     raw: Mutex<Option<std::fs::File>>,
     ident: Option<String>,
@@ -301,9 +285,21 @@ struct Session {
     /// Guid của lần đo vừa ghi (chống ghi trùng)
     last_guid: Option<String>,
     repaint: Box<dyn Fn() + Send>,
-    watch: Arc<Mutex<Watch>>,
     wd: Watchdog,
+    ev_tx: Sender<WaitResult>,
+    ev_rx: std::sync::mpsc::Receiver<WaitResult>,
+    reader: Option<Reader>,
+    /// trạng thái máy báo gần nhất (0 = chưa có)
+    last_status: i32,
+    busy_since: Option<Instant>,
+    last_event: Instant,
 }
+
+/// Pha chờ giữa lệnh 4 và lệnh bật Online. Phần mềm cũ bật Online bằng Timer (100 ms) trên luồng giao diện.
+#[cfg(not(test))]
+const START_DELAY: Duration = Duration::from_millis(300);
+#[cfg(test)]
+const START_DELAY: Duration = Duration::from_millis(1);
 
 impl Session {
     fn log(&self, s: &str) {
@@ -376,15 +372,38 @@ impl Session {
         false
     }
 
-    fn set_online(&self, on: bool) {
+    fn set_online(&mut self, on: bool) {
         self.online.store(on, Ordering::Relaxed);
-        let mut w = self.watch.lock().unwrap();
-        w.online = on;
-        w.busy_since = None;
-        w.last_event = Instant::now();
+        self.busy_since = None;
+        self.last_event = Instant::now();
     }
 
-    /// Khởi tạo DLL và kết nối máy. false = DLL không khởi tạo được.
+    fn start_reader(&mut self) {
+        let quit = Arc::new(AtomicBool::new(false));
+        let (q, api, tx) = (quit.clone(), self.api.clone(), self.ev_tx.clone());
+        let handle = std::thread::spawn(move || {
+            loop {
+                let w = api.wait_event();
+                if q.load(Ordering::Relaxed) || tx.send(w).is_err() {
+                    break;
+                }
+            }
+        });
+        self.reader = Some(Reader { quit, handle });
+    }
+
+    /// Dừng luồng đọc (chỉ dùng khi kết nối lại trong cùng chương trình)
+    fn stop_reader(&mut self) {
+        if let Some(r) = self.reader.take() {
+            r.quit.store(true, Ordering::Relaxed);
+            self.api.cancel_wait();
+            let _ = r.handle.join();
+        }
+        while self.ev_rx.try_recv().is_ok() {}
+    }
+
+    /// Khởi tạo DLL và kết nối máy, theo đúng thứ tự phần mềm cũ:
+    /// init -> đăng ký sự kiện -> chạy luồng đọc sự kiện -> liệt kê máy -> initConnection + lệnh 4 -> chờ -> lệnh 400.
     fn connect(&mut self) -> bool {
         if self.api.init(INIT_NAME, INIT_KEY) != 0 {
             return false;
@@ -392,6 +411,7 @@ impl Session {
         for id in EVENT_IDS {
             self.api.register_event(id);
         }
+        self.start_reader();
         match self.api.list_all() {
             Ok(text) => {
                 self.log(&format!("listAllInstruments: {text}"));
@@ -404,14 +424,37 @@ impl Session {
         true
     }
 
-    /// Tắt Online (nếu được), giải phóng DLL.
-    fn disconnect(&mut self) {
-        if let (Some(id), true) = (self.ident.clone(), self.online.load(Ordering::Relaxed)) {
-            let _ = self.command(&id, CMD_STOP_ONLINE, "");
+    /// Giải phóng hẳn DLL (để kết nối lại trong cùng chương trình)
+    fn release(&mut self) {
+        self.stop_reader();
+        if let Some(id) = self.ident.take() {
+            self.api.deinit_connection(&id);
         }
         self.set_online(false);
-        self.ident = None;
         self.api.de_init();
+    }
+
+    /// Phần mềm cũ chỉ gửi 401 khi máy đang ở trạng thái port/đo xong (không gửi lúc đang đo).
+    fn stop_online_allowed(&self) -> bool {
+        matches!(self.last_status, ST_PORT_CLARITY | ST_PORT_HAZE | ST_NO_PORT | ST_MEASURE_END)
+    }
+
+    /// Tắt Online như phần mềm cũ: nếu đang đo thì chờ đo xong (tối đa 5 s), rồi gửi 401 một lần.
+    fn stop_online_like_old(&mut self) {
+        if !self.online.load(Ordering::Relaxed) {
+            return;
+        }
+        let end = Instant::now() + Duration::from_secs(5);
+        while self.last_status == ST_BUSY && Instant::now() < end {
+            if let Ok(w) = self.ev_rx.recv_timeout(Duration::from_millis(200)) {
+                self.handle_event(w);
+            }
+        }
+        if let (true, Some(id)) = (self.stop_online_allowed(), self.ident.clone()) {
+            let _ = self.send_raw(&id, CMD_STOP_ONLINE, "");
+        } else {
+            self.log(&format!("không gửi 401 (trạng thái máy {}), giống phần mềm cũ", self.last_status));
+        }
     }
 
     /// Giống đóng rồi mở lại chương trình: tắt Online, giải phóng DLL, khởi tạo lại, kết nối lại.
@@ -424,9 +467,7 @@ impl Session {
             // gửi 1 lần, không thử lại: máy đang treo thì lệnh nào cũng hết giờ
             let _ = self.send_raw(&id, CMD_STOP_ONLINE, "");
         }
-        self.set_online(false);
-        self.ident = None;
-        self.api.de_init();
+        self.release();
         let mut n = 0u32;
         while !self.stop.load(Ordering::Relaxed) {
             std::thread::sleep(self.wd.reconnect_pause);
@@ -440,7 +481,7 @@ impl Session {
             if self.connect() && self.ident.is_some() && self.online.load(Ordering::Relaxed) {
                 return;
             }
-            self.api.de_init();
+            self.release();
             if n == 3 {
                 self.send(Event::Error(
                     "Chưa kết nối lại được máy i. Tắt rồi bật lại máy haze-gard i (hoặc rút/cắm lại cáp USB); \
@@ -483,50 +524,58 @@ impl Session {
             ));
             return;
         }
+        let tick = (self.wd.busy_timeout.min(self.wd.heartbeat) / 10).clamp(Duration::from_millis(20), Duration::from_secs(1));
         while !self.stop.load(Ordering::Relaxed) {
-            let w = self.api.wait_event();
-            self.log(&format!("EVENT type={} ident={} code={} data({})={}", w.ev_type, w.ident, w.code, w.data.len(), w.data));
-            if self.stop.load(Ordering::Relaxed) {
-                break;
+            match self.ev_rx.recv_timeout(tick) {
+                Ok(w) if w.ev_type == WAKE => continue,
+                Ok(w) => self.handle_event(w),
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                Err(_) => break,
             }
-            let action = {
-                let mut g = self.watch.lock().unwrap();
-                if w.ev_type != 0 {
-                    g.last_event = Instant::now();
-                }
-                std::mem::replace(&mut g.action, Action::None)
-            };
-            match action {
-                Action::Reset(why) => {
-                    self.reconnect(why);
-                    continue;
-                }
-                Action::Heartbeat => {
-                    self.log("kiểm tra máy (không có sự kiện một lúc)");
-                    if !self.heartbeat() {
-                        self.reconnect("không trả lời lệnh kiểm tra");
-                        continue;
-                    }
-                    self.watch.lock().unwrap().last_event = Instant::now();
-                }
-                Action::None => {}
+            if self.stop.load(Ordering::Relaxed) || !self.online.load(Ordering::Relaxed) {
+                continue;
             }
-            match w.ev_type {
-                EV_ADD => self.add(&w.ident),
-                EV_REMOVE => {
-                    if self.ident.as_deref() == Some(w.ident.as_str()) {
-                        self.set_online(false);
-                        self.ident = None;
-                        self.send(Event::Error("Máy i bị rút / mất kết nối.".into()));
-                    }
+            if self.busy_since.is_some_and(|t| t.elapsed() > self.wd.busy_timeout) {
+                self.reconnect("máy báo đang đo nhưng không báo đo xong");
+            } else if self.last_event.elapsed() > self.wd.heartbeat {
+                self.log("kiểm tra máy (không có sự kiện một lúc)");
+                if self.heartbeat() {
+                    self.last_event = Instant::now();
+                } else {
+                    self.reconnect("không trả lời lệnh kiểm tra");
                 }
-                EV_STATUS if self.ident.as_deref() == Some(w.ident.as_str()) => self.status(w.code, &w.data),
-                0 => {}
-                _ => std::thread::sleep(std::time::Duration::from_millis(50)),
             }
         }
-        // thoát: tắt online mode, giải phóng DLL
-        self.disconnect();
+        if self.exiting.load(Ordering::Relaxed) {
+            // Thoát chương trình: làm như phần mềm cũ của NSG — chỉ tắt Online, KHÔNG hủy chờ sự kiện,
+            // KHÔNG giải phóng DLL; hệ điều hành dọn khi tiến trình kết thúc.
+            self.stop_online_like_old();
+            self.log("đóng chương trình");
+        } else {
+            self.stop_online_like_old();
+            self.release();
+        }
+    }
+
+    fn handle_event(&mut self, w: WaitResult) {
+        self.log(&format!("EVENT type={} ident={} code={} data({})={}", w.ev_type, w.ident, w.code, w.data.len(), w.data));
+        if w.ev_type != 0 {
+            self.last_event = Instant::now();
+        }
+        match w.ev_type {
+            EV_ADD => self.add(&w.ident),
+            EV_REMOVE => {
+                if self.ident.as_deref() == Some(w.ident.as_str()) {
+                    // phần mềm cũ: deinitConnection khi máy bị rút
+                    self.api.deinit_connection(&w.ident);
+                    self.set_online(false);
+                    self.ident = None;
+                    self.send(Event::Error("Máy i bị rút / mất kết nối.".into()));
+                }
+            }
+            EV_STATUS if self.ident.as_deref() == Some(w.ident.as_str()) => self.status(w.code, &w.data),
+            _ => {}
+        }
     }
 
     fn add(&mut self, ident: &str) {
@@ -536,6 +585,8 @@ impl Session {
         self.api.init_connection(ident);
         let serial = self.command(ident, CMD_DEVICE_INFO, "").map(|x| parse_serial(&x)).unwrap_or_default();
         self.ident = Some(ident.to_string());
+        self.last_status = 0;
+        std::thread::sleep(START_DELAY);
         if let Err(e) = self.command(ident, CMD_START_ONLINE, START_ONLINE_PARAMS) {
             // Lần trước tắt chương trình có thể máy chưa kịp thoát Online (lệnh 401 hết giờ):
             // tắt Online rồi bật lại 1 lần.
@@ -555,19 +606,16 @@ impl Session {
     }
 
     fn status(&mut self, code: i32, data: &str) {
-        {
-            let mut w = self.watch.lock().unwrap();
-            if code == ST_BUSY {
-                w.busy_since.get_or_insert_with(Instant::now);
-            } else if code == ST_MEASURE_END || code == ST_ONLINE_END {
-                w.busy_since = None;
-            }
+        self.last_status = code;
+        if code == ST_BUSY {
+            self.busy_since.get_or_insert_with(Instant::now);
+        } else if code == ST_MEASURE_END || code == ST_ONLINE_END {
+            self.busy_since = None;
         }
         match code {
             ST_MEASURE_END => {
-                // Giống phần mềm gốc (InstrumentHazeGard.InstrumentStatus): nếu sự kiện "đo xong" đã kèm
-                // kết quả thì dùng luôn, KHÔNG gửi lệnh 403. Chỉ khi sự kiện không kèm dữ liệu mới đọc bằng 403.
-                // (Gửi 403 khi máy đã đẩy kết quả làm máy i treo màn hình rồi đo lặp lại.)
+                // Giống phần mềm cũ (InstrumentHazeGard.InstrumentStatus): nếu sự kiện "đo xong" đã kèm
+                // kết quả thì dùng luôn; không kèm (thực tế luôn vậy) thì đọc bằng lệnh 403.
                 let data = data.trim_matches(char::from(0)).trim();
                 let res = if !data.is_empty() {
                     parse_measure(data)
@@ -591,6 +639,7 @@ impl Session {
                 self.set_online(false);
                 self.send(Event::Error("Máy i đã thoát chế độ Online (có thể do thao tác trên máy). Đang bật lại...".into()));
                 let id = self.ident.clone().unwrap_or_default();
+                std::thread::sleep(START_DELAY);
                 match self.command(&id, CMD_START_ONLINE, START_ONLINE_PARAMS) {
                     Ok(_) => {
                         self.set_online(true);
@@ -620,6 +669,7 @@ pub mod dll {
     type FRegister = unsafe extern "system" fn(i32) -> i32;
     type FList = unsafe extern "system" fn(*mut u8, u32, *mut i32) -> i32;
     type FConn = unsafe extern "system" fn(*const c_char) -> i32;
+    type FDeConn = unsafe extern "system" fn(*const c_char) -> i32;
     type FSendRecv = unsafe extern "system" fn(*const c_char, *const c_char, u32, *mut u8, u32, *mut i32) -> i32;
     type FWait = unsafe extern "system" fn(i32, *mut i32, *mut u8, u32, *mut i32, *mut u8, u32, *mut i32) -> i32;
     type FIpRange = unsafe extern "system" fn(*const u8);
@@ -633,6 +683,7 @@ pub mod dll {
         register: FRegister,
         list: FList,
         init_conn: FConn,
+        deinit_conn: FDeConn,
         send_recv: FSendRecv,
         wait: FWait,
         cancel: FVoid,
@@ -677,6 +728,7 @@ pub mod dll {
                     register: sym!("registerEventMessage", 4, FRegister),
                     list: sym!("listAllInstruments", 12, FList),
                     init_conn: sym!("initConnection", 4, FConn),
+                    deinit_conn: sym!("deinitConnection", 4, FDeConn),
                     send_recv: sym!("SendReceive", 24, FSendRecv),
                     wait: sym!("waitForEventDataEx", 32, FWait),
                     cancel: sym!("cancelWaitForEvent", 0, FVoid),
@@ -748,6 +800,10 @@ pub mod dll {
             let i = cstr(ident);
             unsafe { (self.init_conn)(i.as_ptr()) }
         }
+        fn deinit_connection(&self, ident: &str) -> i32 {
+            let i = cstr(ident);
+            unsafe { (self.deinit_conn)(i.as_ptr()) }
+        }
         fn send_receive(&self, ident: &str, xml: &str) -> Result<String, i32> {
             let (i, x) = (cstr(ident), cstr(xml));
             let mut buf = vec![0u8; BUF];
@@ -818,6 +874,9 @@ mod tests {
             Ok(r#"<Instruments><Instrument Identifier="USB0"/></Instruments>"#.into())
         }
         fn init_connection(&self, _i: &str) -> i32 {
+            0
+        }
+        fn deinit_connection(&self, _i: &str) -> i32 {
             0
         }
         fn send_receive(&self, _i: &str, xml: &str) -> Result<String, i32> {
@@ -910,6 +969,7 @@ mod tests {
         fn register_event(&self, _id: i32) {}
         fn list_all(&self) -> Result<String, i32> { Ok(r#"<Instruments><Instrument Identifier="USB0"/></Instruments>"#.into()) }
         fn init_connection(&self, _i: &str) -> i32 { 0 }
+        fn deinit_connection(&self, _i: &str) -> i32 { 0 }
         fn send_receive(&self, _i: &str, xml: &str) -> Result<String, i32> {
             self.sent.lock().unwrap().push(xml.to_string());
             let id = xml.split("Id=\"").nth(1).unwrap().split('"').next().unwrap();
@@ -943,7 +1003,8 @@ mod tests {
         Device::stop(&mut inst);
         let sent = api.sent.lock().unwrap().clone();
         // 4, 400 (hết giờ) -> đồng bộ: 4 (nhận nhầm 400), 4 (đúng) -> gửi lại 400 -> ... -> 401 khi dừng
-        assert_eq!(ids(&sent), vec!["4", "400", "4", "4", "400", "401"]);
+        // chưa có trạng thái nào từ máy -> không gửi 401 (giống phần mềm cũ)
+        assert_eq!(ids(&sent), vec!["4", "400", "4", "4", "400"]);
         let text = std::fs::read_to_string(&log).unwrap_or_default();
         assert!(text.contains("không trả lời kịp") && text.contains("đồng bộ lại với máy: OK"), "{text}");
         let _ = std::fs::remove_file(log);
@@ -977,6 +1038,7 @@ mod tests {
         fn register_event(&self, _id: i32) {}
         fn list_all(&self) -> Result<String, i32> { Ok(r#"<Instruments><Instrument Identifier="USB0"/></Instruments>"#.into()) }
         fn init_connection(&self, _i: &str) -> i32 { 0 }
+        fn deinit_connection(&self, _i: &str) -> i32 { 0 }
         fn send_receive(&self, _i: &str, xml: &str) -> Result<String, i32> {
             self.sent.lock().unwrap().push(xml.to_string());
             let id = xml.split("Id=\"").nth(1).unwrap().split('"').next().unwrap();
@@ -1088,7 +1150,33 @@ mod tests {
         assert!(inst.is_online());
         Device::stop(&mut inst);
         let sent = api.sent.lock().unwrap().clone();
-        assert_eq!(ids(&sent), vec!["4", "400", "400", "401"], "{sent:?}");
+        assert_eq!(ids(&sent), vec!["4", "400", "400"], "{sent:?}");
+        let _ = std::fs::remove_file(log);
+    }
+
+    /// Thoát chương trình: như phần mềm cũ — chờ lần đo đang dở xong, gửi 401, KHÔNG cancel/deInit.
+    #[test]
+    fn exit_like_old_client() {
+        let api = Hangy::new(vec![ST_PORT_HAZE, ST_BUSY], false);
+        let (tx, rx) = channel();
+        let log = std::env::temp_dir().join(format!("hz_ex_{}.log", std::process::id()));
+        let wd = Watchdog { heartbeat: Duration::from_secs(60), busy_timeout: Duration::from_secs(60), ..FAST };
+        let mut inst = InstrumentI::start_with(api.clone(), tx, log.clone(), String::new(), || {}, wd);
+        let _ = collect(&rx, 200);
+        // máy đang đo (BUSY): thoát phải chờ "đo xong" rồi mới gửi 401
+        let api2 = api.clone();
+        let t = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(300));
+            api2.script.lock().unwrap().push(ST_MEASURE_END);
+            api2.cancel_wait(); // đánh thức lần chờ hiện tại của máy giả để nó phát sự kiện kế tiếp
+        });
+        let t0 = std::time::Instant::now();
+        inst.close_for_exit();
+        t.join().unwrap();
+        assert!(t0.elapsed() >= Duration::from_millis(250), "phải chờ đo xong");
+        let sent = api.sent.lock().unwrap().clone();
+        assert_eq!(ids(&sent), vec!["4", "400", "403", "401"], "{sent:?}");
+        assert!(!sent.iter().any(|x| x == "deinit"), "không giải phóng DLL khi thoát: {sent:?}");
         let _ = std::fs::remove_file(log);
     }
 
@@ -1137,6 +1225,7 @@ int listAllInstruments(unsigned char*buf, unsigned int size, int*n);
 int listAllInstruments(unsigned char*buf, unsigned int size, int*n){ const char*s="<Instruments><Instrument Identifier=\"USB0\"/></Instruments>"; strcpy((char*)buf,s); *n=(int)strlen(s); return 0; }
 int initConnection(const char*i);
 int initConnection(const char*i){ return 0; }
+int deinitConnection(const char*i){ return 0; }
 int SendReceive(const char*i,const char*x,unsigned int len,unsigned char*buf,unsigned int size,int*n);
 int SendReceive(const char*i,const char*x,unsigned int len,unsigned char*buf,unsigned int size,int*n){
   if(strncmp(x,"<?xml",5)!=0 || len!=strlen(x)) return 5;
