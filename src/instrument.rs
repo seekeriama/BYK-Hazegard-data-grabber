@@ -16,6 +16,8 @@ pub enum Event {
     ConnectedI { serial: String, identifier: String },
     Result { t: Option<f64>, h: Option<f64> },
     PortSwitch,
+    /// Máy i đã ra khỏi chế độ Online (đang calibration / thao tác trên máy). Chờ người dùng bấm "Xong calibration".
+    Paused(String),
     Error(String),
 }
 
@@ -28,7 +30,17 @@ pub trait Device {
     fn is_online(&self) -> bool;
     /// Gửi lệnh đo từ PC (chỉ máy plus; máy i đo trực tiếp trên máy)
     fn operate(&self);
+    /// Dừng hẳn (dùng khi kết nối lại / đổi cài đặt)
     fn stop(&mut self);
+    /// Dừng khi thoát chương trình (máy i: làm giống phần mềm cũ của NSG)
+    fn close_for_exit(&mut self) {
+        self.stop();
+    }
+    /// Tạm ra khỏi Online để calibration trên máy (true) / bật lại Online (false), không đóng chương trình.
+    /// Trả false nếu thiết bị không hỗ trợ (giao diện sẽ dừng/mở lại kết nối thay thế).
+    fn set_calibration(&mut self, _on: bool) -> bool {
+        false
+    }
 }
 
 impl Device for Instrument {
