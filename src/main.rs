@@ -129,18 +129,90 @@ fn demote(order: &[String], bad: &str) -> Vec<String> {
     v
 }
 
+fn lock_path() -> std::path::PathBuf {
+    std::env::temp_dir().join("HazeGardLogger.lock")
+}
+
 /// Chỉ cho chạy 1 cửa sổ: 2 cửa sổ cùng dùng BYKCommunication.dll sẽ tranh nhau máy i.
-/// Giữ khoá (file trong thư mục tạm, mở độc quyền) suốt thời gian chương trình chạy.
+/// Giữ khoá (file trong thư mục tạm, không cho ai khác ghi) suốt thời gian chương trình chạy;
+/// trong file ghi số tiến trình (PID) để lần mở sau tắt được nếu nó bị kẹt ngầm.
 fn single_instance() -> Option<std::fs::File> {
-    let path = std::env::temp_dir().join("HazeGardLogger.lock");
     let mut o = std::fs::OpenOptions::new();
     o.create(true).write(true);
     #[cfg(windows)]
     {
         use std::os::windows::fs::OpenOptionsExt;
-        o.share_mode(0);
+        o.share_mode(1); // FILE_SHARE_READ: tiến trình khác chỉ đọc được PID
     }
-    o.open(path).ok()
+    let mut f = o.open(lock_path()).ok()?;
+    let _ = f.set_len(0);
+    let _ = write!(f, "{}", std::process::id());
+    let _ = f.flush();
+    Some(f)
+}
+
+/// PID của chương trình đang giữ khoá
+fn locked_pid() -> Option<u32> {
+    // std mở file với chế độ chia sẻ đọc+ghi, nên đọc được dù tiến trình kia đang giữ file
+    std::fs::read_to_string(lock_path()).ok()?.trim().parse().ok()
+}
+
+/// Hỏi người dùng có tắt chương trình cũ (đang chạy ngầm / bị kẹt) không.
+fn ask_kill_old() -> bool {
+    #[cfg(windows)]
+    {
+        rfd::MessageDialog::new()
+            .set_level(rfd::MessageLevel::Warning)
+            .set_title("Haze Gard")
+            .set_description(
+                "Haze Gard đang chạy rồi.\n\n\
+                 Nếu KHÔNG thấy cửa sổ Haze Gard nào trên màn hình (chương trình cũ bị kẹt ngầm), \
+                 chọn Yes để tắt nó và mở lại.\n\n\
+                 Nếu cửa sổ đang mở (bị thu nhỏ / nằm sau cửa sổ khác), chọn No.",
+            )
+            .set_buttons(rfd::MessageButtons::YesNo)
+            .show()
+            == rfd::MessageDialogResult::Yes
+    }
+    #[cfg(not(windows))]
+    false
+}
+
+/// Tắt hẳn tiến trình cũ (cả tiến trình con), không hiện cửa sổ đen.
+fn kill_process_tree(pid: u32) {
+    let mut c = Command::new("taskkill");
+    c.args(["/F", "/T", "/PID", &pid.to_string()]);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        c.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    }
+    let _ = c.status();
+}
+
+/// Lấy khoá 1-cửa-sổ; nếu đang có chương trình khác giữ thì hỏi tắt nó.
+fn acquire_single_instance() -> Option<std::fs::File> {
+    if let Some(f) = single_instance() {
+        return Some(f);
+    }
+    if !ask_kill_old() {
+        return None;
+    }
+    match locked_pid() {
+        Some(pid) if pid != std::process::id() => {
+            startup_log(&format!("tắt chương trình cũ bị kẹt (PID {pid})"));
+            kill_process_tree(pid);
+        }
+        _ => startup_log("không đọc được PID chương trình cũ"),
+    }
+    for _ in 0..20 {
+        std::thread::sleep(std::time::Duration::from_millis(250));
+        if let Some(f) = single_instance() {
+            return Some(f);
+        }
+    }
+    show_info("Không tắt được chương trình cũ. Mở Task Manager, tìm hazegard_gui và chọn End task.");
+    None
 }
 
 fn launcher() -> i32 {
@@ -204,9 +276,8 @@ fn main() {
     }));
     let direct = std::env::args().any(|a| a == "--direct") || std::env::var_os("WGPU_BACKEND").is_some();
     // Tiến trình chính giữ khoá 1-cửa-sổ; tiến trình con (do chính nó mở) không cần.
-    let _lock = if is_child { None } else { single_instance() };
+    let _lock = if is_child { None } else { acquire_single_instance() };
     if !is_child && _lock.is_none() {
-        show_info("Haze Gard đang chạy rồi (có thể cửa sổ đang bị thu nhỏ hoặc nằm sau cửa sổ khác).\n\nKhông mở thêm cửa sổ thứ hai.");
         exit(2);
     }
     let code = if is_child {

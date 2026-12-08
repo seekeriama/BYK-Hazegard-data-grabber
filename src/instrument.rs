@@ -26,7 +26,7 @@ enum Cmd {
 }
 
 /// Giao diện chung cho máy plus (RS232) và máy i (DLL).
-pub trait Device {
+pub trait Device: Send {
     fn is_online(&self) -> bool;
     /// Gửi lệnh đo từ PC (chỉ máy plus; máy i đo trực tiếp trên máy)
     fn operate(&self);

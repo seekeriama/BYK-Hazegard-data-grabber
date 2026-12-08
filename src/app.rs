@@ -990,9 +990,18 @@ impl eframe::App for HazeGardApp {
     }
 
     fn on_exit(&mut self) {
+        self.retry_pending();
         if let Some(mut i) = self.inst.take() {
-            i.close_for_exit();
+            // tắt Online cho máy (tối đa vài giây), không để việc này giữ chương trình lại
+            let (tx, rx) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                i.close_for_exit();
+                let _ = tx.send(());
+            });
+            let _ = rx.recv_timeout(std::time::Duration::from_secs(6));
         }
+        // Thoát hẳn: không chờ DLL / driver đồ họa dọn dẹp (có thể kẹt và giữ tiến trình chạy ngầm)
+        crate::hard_exit(0);
     }
 }
 
