@@ -30,7 +30,13 @@ impl eframe::App for Wrap {
         let steps: [(f32, u8); 12] = [(1.5, 0), (2.0, 1), (2.6, 1), (3.2, 1), (3.8, 1), (4.4, 1), (5.8, 2), (6.2, 3), (7.0, 4), (7.6, 5), (8.4, 6), (9.5, 7)];
         if self.step < steps.len() && t >= steps[self.step].0 {
             match steps[self.step].1 {
-                0 => self.app.test_set_run("5497", "120"),
+                0 => {
+                    if std::env::var_os("DEMO_GRR").is_some() {
+                        self.app.test_set_grr("Nguyen Van A", "1", "2", "7")
+                    } else {
+                        self.app.test_set_run("5497", "120")
+                    }
+                }
                 1 => self.app.trigger_measure(),
                 2 => { self.pending_name = Some("1_after_5_readings"); self.shot(ctx); }
                 3 => self.app.trigger_measure(), // RunMinute trống -> báo lỗi, không đo

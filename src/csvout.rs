@@ -141,6 +141,52 @@ impl DailyCsv {
     }
 }
 
+// ---------------------------------------------------------------------------------------------
+//  Gage R&R: gagerr_hazegard_<yyyymmdd>.csv (tách khỏi file đo online)
+// ---------------------------------------------------------------------------------------------
+pub const GRR_HEADER: &str = "Line,Measurement time,Operator,Group,Repeat,Sample,CTransmission,CHaze,TOffsetApplied,HOffsetApplied";
+
+#[derive(Debug, Clone, Default)]
+pub struct GrrRow {
+    pub line: String,
+    pub operator: String,
+    pub group: String,
+    pub repeat: String,
+    pub sample: String,
+    pub t_offset: String,
+    pub h_offset: String,
+}
+
+pub fn grr_path(outdir: &Path, dt: &NaiveDateTime) -> PathBuf {
+    outdir.join(format!("gagerr_hazegard_{}.csv", dt.format("%Y%m%d")))
+}
+
+/// Ghi 1 dòng Gage R&R (tạo file + tiêu đề nếu chưa có).
+pub fn write_grr(path: &Path, dt: &NaiveDateTime, t: Option<f64>, h: Option<f64>, e: &GrrRow) -> std::io::Result<()> {
+    let is_new = std::fs::metadata(path).map(|m| m.len() == 0).unwrap_or(true);
+    let cells = [
+        cell(&e.line),
+        dt.format("%d/%m/%Y %H:%M:%S").to_string(),
+        cell(&e.operator),
+        cell(&e.group),
+        cell(&e.repeat),
+        cell(&e.sample),
+        cell(&fmt_num(t, 1)),
+        cell(&fmt_num(h, 2)),
+        cell(&e.t_offset),
+        cell(&e.h_offset),
+    ];
+    let mut f = OpenOptions::new().create(true).append(true).open(path)?;
+    let mut buf = String::new();
+    if is_new {
+        buf.push_str(GRR_HEADER);
+        buf.push_str("\r\n");
+    }
+    buf.push_str(&cells.join(","));
+    buf.push_str("\r\n");
+    f.write_all(buf.as_bytes())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -174,5 +220,24 @@ mod tests {
     #[test]
     fn offset_format() {
         assert_eq!((fmt_offset(-0.6), fmt_offset(0.0), fmt_offset(-10.0)), ("-0.6".into(), "0".into(), "-10".into()));
+    }
+
+    #[test]
+    fn grr_row_format() {
+        let dir = std::env::temp_dir().join(format!("hz_grr_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let dt = chrono::NaiveDate::from_ymd_opt(2026, 12, 18).unwrap().and_hms_opt(9, 5, 7).unwrap();
+        let p = grr_path(&dir, &dt);
+        assert!(p.ends_with("gagerr_hazegard_20261218.csv"));
+        let _ = std::fs::remove_file(&p);
+        let r = GrrRow { line: "VGI3".into(), operator: "Nguyen Van A".into(), group: "2".into(), repeat: "1".into(), sample: "7".into(), t_offset: "-0.6".into(), h_offset: "0".into() };
+        write_grr(&p, &dt, Some(85.04), Some(1.567), &r).unwrap();
+        write_grr(&p, &dt, None, Some(1.5), &r).unwrap();
+        let text = std::fs::read_to_string(&p).unwrap();
+        assert_eq!(
+            text,
+            format!("{GRR_HEADER}\r\nVGI3,18/12/2026 09:05:07,Nguyen Van A,2,1,7,85.0,1.57,-0.6,0\r\nVGI3,18/12/2026 09:05:07,Nguyen Van A,2,1,7,\"\",1.50,-0.6,0\r\n")
+        );
+        let _ = std::fs::remove_dir_all(dir);
     }
 }
