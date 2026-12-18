@@ -958,6 +958,7 @@ impl HazeGardApp {
         let mut do_save = false;
         let mut cancel = false;
         let pw_open = self.pw.is_some();
+        let grr = self.mode == Mode::GageRR;
         if let Some(s) = self.settings.as_mut() {
             egui::Window::new("Cài đặt").collapsible(false).resizable(false).anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]).enabled(!pw_open).show(ctx, |ui| {
                 egui::Grid::new("settings").num_columns(2).spacing([10.0, 8.0]).show(ui, |ui| {
@@ -1025,15 +1026,20 @@ impl HazeGardApp {
                     ui.end_row();
                 });
                 ui.add_space(4.0);
-                ui.group(|ui| {
-                    ui.label("Định dạng tên file CSV (chọn 1-3):");
-                    ui.horizontal(|ui| {
-                        let labels = ["Default (hazegarddata…)", "ERS", "Sequoia"];
-                        for (i, l) in labels.iter().enumerate() {
-                            ui.checkbox(&mut s.formats[i], *l);
-                        }
+                if grr {
+                    // Gage R&R luôn ghi gagerr_hazegard_<yyyymmdd>.csv; lựa chọn định dạng (của bản đo online) giữ nguyên
+                    ui.label(RichText::new("File CSV: gagerr_hazegard_<yyyymmdd>.csv").color(Color32::GRAY));
+                } else {
+                    ui.group(|ui| {
+                        ui.label("Định dạng tên file CSV (chọn 1-3):");
+                        ui.horizontal(|ui| {
+                            let labels = ["Default (hazegarddata…)", "ERS", "Sequoia"];
+                            for (i, l) in labels.iter().enumerate() {
+                                ui.checkbox(&mut s.formats[i], *l);
+                            }
+                        });
                     });
-                });
+                }
                 ui.checkbox(&mut s.release_first, "Giải phóng máy đang kẹt Online Mode khi khởi động (gửi 50h)");
                 ui.label(RichText::new("Kết quả ghi vào CSV = giá trị máy đo + offset").color(Color32::GRAY));
                 if let Some(e) = &s.error {
