@@ -39,17 +39,23 @@ jobs:
 
       - name: Đặt tên file
         shell: pwsh
-        run: Copy-Item target/i686-pc-windows-msvc/release/hazegard-gui.exe hazegard_gui.exe
+        run: |
+          Copy-Item target/i686-pc-windows-msvc/release/hazegard-gui.exe hazegard_gui.exe
+          Copy-Item target/i686-pc-windows-msvc/release/hazegard_grr.exe hazegard_grr.exe
 
       - uses: actions/upload-artifact@v4
         with:
           name: hazegard_gui
-          path: hazegard_gui.exe
+          path: |
+            hazegard_gui.exe
+            hazegard_grr.exe
 
       - name: Tạo Release (khi đẩy tag v* hoặc điền tên tag)
         if: startsWith(github.ref, 'refs/tags/v') || inputs.release_tag != ''
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ inputs.release_tag || github.ref_name }}
-          files: hazegard_gui.exe
+          files: |
+            hazegard_gui.exe
+            hazegard_grr.exe
           generate_release_notes: true

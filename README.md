@@ -49,3 +49,16 @@ File nằm ở `target\i686-pc-windows-msvc\release\hazegard-gui.exe`.
 cargo test --lib
 cargo run --example gui_demo -- <thư mục lưu ảnh chụp>   # máy giả lập + chụp màn hình
 ```
+
+
+## Gage R&R (`hazegard_grr.exe`)
+
+Chương trình riêng để đo mẫu Gage R&R, build cùng lúc với `hazegard_gui.exe` (chung mã nguồn, chung cài đặt,
+kết nối máy plus/i, offset %T/%H, nút Calibration).
+
+- Ô nhập: **Operator name** (không dấu), **Group** (số), **Repeat** (số), **Number of samples** (số, 1–100).
+  Không có RunNumber / RunMinute / 5 vị trí.
+- Đo đủ *Number of samples* mẫu thì hết lượt; ô **Repeat** được xoá, nhập Repeat mới rồi đo lượt tiếp.
+- Mỗi lần đo ghi ngay vào `gagerr_hazegard_<yyyymmdd>.csv` (thư mục lưu CSV trong Cài đặt), cột:
+  `Line,Measurement time,Operator,Group,Repeat,Sample,CTransmission,CHaze,TOffsetApplied,HOffsetApplied`.
+- Chỉ chạy 1 trong 2 chương trình tại một thời điểm (cùng dùng máy đo).

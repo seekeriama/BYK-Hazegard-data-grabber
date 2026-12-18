@@ -3,6 +3,7 @@ pub mod config;
 pub mod csvout;
 pub mod instrument;
 pub mod instrument_i;
+pub mod launch;
 pub mod protocol;
 
 /// Kết thúc tiến trình ngay lập tức, không chờ thư viện ngoài (BYKCommunication.dll, driver đồ họa) dọn dẹp.
