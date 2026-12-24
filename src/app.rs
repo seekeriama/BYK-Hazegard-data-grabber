@@ -1,7 +1,7 @@
 //! Giao diện Haze Gard (egui)
 
 use crate::config::{self, Config, ConfigStore, FILE_FORMATS};
-use crate::csvout::{DailyCsv, RowInfo, fmt_offset};
+use crate::csvout::{DailyCsv, GrrRow, RowInfo, fmt_offset, grr_path, write_grr};
 use crate::instrument::{Device, Event, Instrument};
 use crate::instrument_i::InstrumentI;
 use chrono::{Local, NaiveDateTime};
@@ -10,6 +10,38 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::{Duration, Instant};
+
+/// Chương trình chạy ở chế độ nào (mỗi chế độ là 1 file exe riêng, chung mã nguồn)
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Mode {
+    /// Đo online: RunNumber, RunMinute, 5 vị trí LE..RE -> hazegarddata<yyyymmdd>.csv
+    Online,
+    /// Đo mẫu Gage R&R: Operator, Group, Repeat, Number of samples -> gagerr_hazegard_<yyyymmdd>.csv
+    GageRR,
+}
+
+impl Mode {
+    pub fn title(self) -> &'static str {
+        match self {
+            Mode::Online => "Haze Gard",
+            Mode::GageRR => "Haze Gard - Gage R&R",
+        }
+    }
+}
+
+static MODE: std::sync::OnceLock<Mode> = std::sync::OnceLock::new();
+
+/// Đặt chế độ (gọi 1 lần lúc khởi động, trước khi tạo giao diện)
+pub fn set_mode(m: Mode) {
+    let _ = MODE.set(m);
+}
+
+pub fn mode() -> Mode {
+    *MODE.get().unwrap_or(&Mode::Online)
+}
+
+/// Số mẫu tối đa cho 1 lượt Gage R&R
+pub const GRR_MAX_SAMPLES: usize = 100;
 
 const POSITIONS: [&str; 5] = ["LE", "LC", "CC", "RC", "RE"]; // thứ tự đo
 const BUTTON_ORDER: [&str; 5] = ["RE", "RC", "CC", "LC", "LE"]; // thứ tự hiển thị từ trên xuống
@@ -65,7 +97,13 @@ struct PwState {
 }
 
 /// (file đích, thời điểm, T, H, dòng) – mỗi file đang bị khoá được thử ghi lại riêng
-type PendingRow = (PathBuf, NaiveDateTime, Option<f64>, Option<f64>, RowInfo);
+#[derive(Clone)]
+enum Rec {
+    Online(RowInfo),
+    Grr(GrrRow),
+}
+
+type PendingRow = (PathBuf, NaiveDateTime, Option<f64>, Option<f64>, Rec);
 
 pub struct HazeGardApp {
     ctx: egui::Context,
@@ -87,6 +125,17 @@ pub struct HazeGardApp {
     run_number: String,
     run_minute: String,
     focus_run_minute: bool,
+
+    /// đo online hay Gage R&R (lấy từ chương trình đang chạy)
+    mode: Mode,
+    // Gage R&R
+    operator: String,
+    group: String,
+    repeat: String,
+    n_samples: String,
+    /// số mẫu của lượt đang đo (chốt khi đo mẫu đầu tiên)
+    grr_n: usize,
+    focus_repeat: bool,
 
     k: usize,
     seq: Vec<&'static str>,
@@ -197,6 +246,13 @@ impl HazeGardApp {
             run_number: String::new(),
             run_minute: String::new(),
             focus_run_minute: false,
+            mode: mode(),
+            operator: String::new(),
+            group: String::new(),
+            repeat: String::new(),
+            n_samples: String::new(),
+            grr_n: 0,
+            focus_repeat: false,
             k: 0,
             seq: vec![],
             selected: [true; 5],
@@ -239,11 +295,22 @@ impl HazeGardApp {
         let mut failed = false;
         for p in self.store.paths_for(&now) {
             if self.store.write_to(&p, &now, t, h, &row).is_err() {
-                self.pending.push((p, now, t, h, row.clone()));
+                self.pending.push((p, now, t, h, Rec::Online(row.clone())));
                 failed = true;
             }
         }
         if failed {
+            self.write_log(
+                "!! Không ghi được file CSV (đang mở trong Excel?). Sẽ tự ghi lại khi đóng file.\n",
+                Kind::Err,
+            );
+        }
+    }
+
+    fn save_grr_row(&mut self, now: NaiveDateTime, t: Option<f64>, h: Option<f64>, row: GrrRow) {
+        let p = grr_path(&self.store.outdir, &now);
+        if write_grr(&p, &now, t, h, &row).is_err() {
+            self.pending.push((p, now, t, h, Rec::Grr(row)));
             self.write_log(
                 "!! Không ghi được file CSV (đang mở trong Excel?). Sẽ tự ghi lại khi đóng file.\n",
                 Kind::Err,
@@ -258,7 +325,11 @@ impl HazeGardApp {
         let items = std::mem::take(&mut self.pending);
         let n = items.len();
         for it in items {
-            if self.store.write_to(&it.0, &it.1, it.2, it.3, &it.4).is_err() {
+            let res = match &it.4 {
+                Rec::Online(r) => self.store.write_to(&it.0, &it.1, it.2, it.3, r),
+                Rec::Grr(r) => write_grr(&it.0, &it.1, it.2, it.3, r),
+            };
+            if res.is_err() {
                 self.pending.push(it);
             }
         }
@@ -383,7 +454,29 @@ impl HazeGardApp {
         }
     }
 
+    /// Gage R&R: kiểm tra 4 ô nhập. Trả về lỗi đầu tiên.
+    fn grr_check(&self) -> Option<&'static str> {
+        let op = self.operator.trim();
+        let num = |s: &str| s.trim().parse::<u32>().ok();
+        if op.is_empty() {
+            Some("Chưa nhập Operator name")
+        } else if !op.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, ' ' | '.' | '-' | '_')) {
+            Some("Operator name: gõ không dấu (A-Z, 0-9)")
+        } else if num(&self.group).is_none() {
+            Some("Group phải là số")
+        } else if num(&self.repeat).is_none() {
+            Some("Repeat phải là số")
+        } else if !num(&self.n_samples).is_some_and(|n| (1..=GRR_MAX_SAMPLES as u32).contains(&n)) {
+            Some("Number of samples: số 1-100")
+        } else {
+            None
+        }
+    }
+
     fn check_ready(&self) -> Option<&'static str> {
+        if self.mode == Mode::GageRR {
+            return self.grr_check();
+        }
         if self.current_seq().is_empty() {
             Some("Chưa chọn vị trí đo")
         } else if self.run_number.trim().is_empty() {
@@ -424,6 +517,10 @@ impl HazeGardApp {
             self.set_status(p, Kind::Err);
             return;
         }
+        if self.mode == Mode::GageRR {
+            self.on_result_grr(t, h);
+            return;
+        }
         if self.k == 0 {
             self.seq = self.current_seq();
         }
@@ -452,6 +549,39 @@ impl HazeGardApp {
             self.seq.clear();
             self.run_minute.clear();
             self.focus_run_minute = true;
+        }
+        self.set_status("port haze", Kind::Ok);
+    }
+
+    fn on_result_grr(&mut self, t: Option<f64>, h: Option<f64>) {
+        if self.k == 0 {
+            self.grr_n = self.n_samples.trim().parse().unwrap_or(1);
+        }
+        let sample = self.k + 1;
+        let (toff, hoff) = (self.cfg.t_offset, self.cfg.h_offset);
+        let tc = t.map(|v| v + toff);
+        let hc = h.map(|v| v + hoff);
+        let row = GrrRow {
+            line: self.cfg.line.clone(),
+            operator: self.operator.trim().to_string(),
+            group: self.group.trim().to_string(),
+            repeat: self.repeat.trim().to_string(),
+            sample: sample.to_string(),
+            t_offset: fmt_offset(toff),
+            h_offset: fmt_offset(hoff),
+        };
+        let rep = row.repeat.clone();
+        self.save_grr_row(Local::now().naive_local(), tc, hc, row);
+        let ts = tc.map(|v| format!("{v:.1}")).unwrap_or("-".into());
+        let hs = hc.map(|v| format!("{v:.2}")).unwrap_or("-".into());
+        self.write_log(&format!("R{rep} #{sample}/{}: T {ts} H {hs}\n", self.grr_n), Kind::Normal);
+        self.k += 1;
+        if self.k >= self.grr_n {
+            // xong 1 lượt: Repeat xoá để nhập lần đo tiếp theo
+            self.write_log(&format!("Xong lượt Repeat {rep} ({} mẫu). Nhập Repeat mới để đo tiếp.\n\n", self.grr_n), Kind::Ok);
+            self.k = 0;
+            self.repeat.clear();
+            self.focus_repeat = true;
         }
         self.set_status("port haze", Kind::Ok);
     }
@@ -628,7 +758,12 @@ impl HazeGardApp {
     fn draw_main(&mut self, ui: &mut egui::Ui) {
         // dòng "Connected"
         let conn_text = if self.connected {
-            RichText::new(format!("Connected: {}", self.cfg.line)).color(Color32::BLACK)
+            RichText::new(if self.mode == Mode::GageRR {
+                format!("Connected: {}   –   GAGE R&R", self.cfg.line)
+            } else {
+                format!("Connected: {}", self.cfg.line)
+            })
+            .color(Color32::BLACK)
         } else {
             RichText::new("Chưa kết nối  (nhấp đúp vào đây để cài đặt)").color(C_ERR)
         };
@@ -647,7 +782,7 @@ impl HazeGardApp {
         ui.horizontal_top(|ui| {
             // --- cột trái ---
             ui.vertical(|ui| {
-                ui.set_width(225.0);
+                ui.set_width(if self.mode == Mode::GageRR { 255.0 } else { 225.0 });
                 egui::Grid::new("fields").num_columns(2).spacing([8.0, 5.0]).show(ui, |ui| {
                     let ro = |ui: &mut egui::Ui, label: &str, text: &str, w: f32| {
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| ui.label(label));
@@ -675,21 +810,52 @@ impl HazeGardApp {
                     });
                     ui.end_row();
 
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| ui.label("RunNumber"));
-                    ui.add_enabled(!locked, egui::TextEdit::singleline(&mut self.run_number).desired_width(115.0));
-                    ui.end_row();
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| ui.label("RunMinute"));
-                    let r = ui.add_enabled(!locked, egui::TextEdit::singleline(&mut self.run_minute).desired_width(115.0));
-                    if self.focus_run_minute {
-                        r.request_focus();
-                        self.focus_run_minute = false;
+                    if self.mode == Mode::GageRR {
+                        let lbl = |ui: &mut egui::Ui, t: &str| {
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| ui.label(t));
+                        };
+                        lbl(ui, "Operator name");
+                        ui.add_enabled(!locked, egui::TextEdit::singleline(&mut self.operator).desired_width(115.0).hint_text("khong dau"));
+                        ui.end_row();
+                        lbl(ui, "Group");
+                        ui.add_enabled(!locked, egui::TextEdit::singleline(&mut self.group).desired_width(60.0).char_limit(4));
+                        ui.end_row();
+                        lbl(ui, "Repeat");
+                        let r = ui.add_enabled(!locked, egui::TextEdit::singleline(&mut self.repeat).desired_width(60.0).char_limit(4));
+                        if self.focus_repeat {
+                            r.request_focus();
+                            self.focus_repeat = false;
+                        }
+                        ui.end_row();
+                        lbl(ui, "Number of samples");
+                        ui.add_enabled(!locked, egui::TextEdit::singleline(&mut self.n_samples).desired_width(60.0).char_limit(3));
+                        ui.end_row();
+                        // chỉ nhận số ở 3 ô số
+                        for f in [&mut self.group, &mut self.repeat, &mut self.n_samples] {
+                            f.retain(|c| c.is_ascii_digit());
+                        }
+                    } else {
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| ui.label("RunNumber"));
+                        ui.add_enabled(!locked, egui::TextEdit::singleline(&mut self.run_number).desired_width(115.0));
+                        ui.end_row();
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| ui.label("RunMinute"));
+                        let r = ui.add_enabled(!locked, egui::TextEdit::singleline(&mut self.run_minute).desired_width(115.0));
+                        if self.focus_run_minute {
+                            r.request_focus();
+                            self.focus_run_minute = false;
+                        }
+                        ui.end_row();
                     }
-                    ui.end_row();
 
                     ro(ui, "Delay (s)", "0", 50.0);
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| ui.label("Reading"));
                     ui.horizontal(|ui| {
-                        let (k, n) = (self.k.to_string(), self.current_seq().len().to_string());
+                        let n = if self.mode == Mode::GageRR {
+                            if self.k > 0 { self.grr_n } else { self.n_samples.trim().parse().unwrap_or(0) }
+                        } else {
+                            self.current_seq().len()
+                        };
+                        let (k, n) = (self.k.to_string(), n.to_string());
                         ui.add(egui::TextEdit::singleline(&mut k.as_str()).desired_width(40.0).align(egui::Align2::CENTER_CENTER));
                         ui.label("of");
                         ui.add(egui::TextEdit::singleline(&mut n.as_str()).desired_width(40.0).align(egui::Align2::CENTER_CENTER));
@@ -710,7 +876,8 @@ impl HazeGardApp {
 
             // --- cột giữa: nhật ký ---
             let dark_text = ui.visuals().text_color();
-            let log_w = (ui.available_width() - 88.0).max(120.0);
+            let grr = self.mode == Mode::GageRR;
+            let log_w = if grr { ui.available_width().max(120.0) } else { (ui.available_width() - 88.0).max(120.0) };
             let log_h = (ui.available_height() - 50.0).max(200.0);
             egui::Frame::new().fill(Color32::WHITE).stroke(egui::Stroke::new(1.0, Color32::GRAY)).inner_margin(4.0).show(ui, |ui| {
                 ui.set_width(log_w - 10.0);
@@ -726,7 +893,10 @@ impl HazeGardApp {
                 });
             });
 
-            // --- cột phải: 5 vị trí ---
+            // --- cột phải: 5 vị trí (không có ở chế độ Gage R&R) ---
+            if grr {
+                return;
+            }
             ui.add_space(6.0);
             let mut clicked: Option<&str> = None;
             let seq = self.current_seq();
@@ -788,6 +958,7 @@ impl HazeGardApp {
         let mut do_save = false;
         let mut cancel = false;
         let pw_open = self.pw.is_some();
+        let grr = self.mode == Mode::GageRR;
         if let Some(s) = self.settings.as_mut() {
             egui::Window::new("Cài đặt").collapsible(false).resizable(false).anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]).enabled(!pw_open).show(ctx, |ui| {
                 egui::Grid::new("settings").num_columns(2).spacing([10.0, 8.0]).show(ui, |ui| {
@@ -855,15 +1026,20 @@ impl HazeGardApp {
                     ui.end_row();
                 });
                 ui.add_space(4.0);
-                ui.group(|ui| {
-                    ui.label("Định dạng tên file CSV (chọn 1-3):");
-                    ui.horizontal(|ui| {
-                        let labels = ["Default (hazegarddata…)", "ERS", "Sequoia"];
-                        for (i, l) in labels.iter().enumerate() {
-                            ui.checkbox(&mut s.formats[i], *l);
-                        }
+                if grr {
+                    // Gage R&R luôn ghi gagerr_hazegard_<yyyymmdd>.csv; lựa chọn định dạng (của bản đo online) giữ nguyên
+                    ui.label(RichText::new("File CSV: gagerr_hazegard_<yyyymmdd>.csv").color(Color32::GRAY));
+                } else {
+                    ui.group(|ui| {
+                        ui.label("Định dạng tên file CSV (chọn 1-3):");
+                        ui.horizontal(|ui| {
+                            let labels = ["Default (hazegarddata…)", "ERS", "Sequoia"];
+                            for (i, l) in labels.iter().enumerate() {
+                                ui.checkbox(&mut s.formats[i], *l);
+                            }
+                        });
                     });
-                });
+                }
                 ui.checkbox(&mut s.release_first, "Giải phóng máy đang kẹt Online Mode khi khởi động (gửi 50h)");
                 ui.label(RichText::new("Kết quả ghi vào CSV = giá trị máy đo + offset").color(Color32::GRAY));
                 if let Some(e) = &s.error {
@@ -944,6 +1120,14 @@ impl HazeGardApp {
         self.run_minute = minute.into();
     }
     #[doc(hidden)]
+    pub fn test_set_grr(&mut self, operator: &str, group: &str, repeat: &str, n: &str) {
+        self.mode = Mode::GageRR;
+        self.operator = operator.into();
+        self.group = group.into();
+        self.repeat = repeat.into();
+        self.n_samples = n.into();
+    }
+    #[doc(hidden)]
     pub fn test_prompt_password(&mut self) {
         self.open_settings();
         if let Some(s) = self.settings.as_mut() {
@@ -1010,6 +1194,40 @@ mod tests {
     use super::*;
 
     /// Luồng đổi cài đặt: sai password -> không lưu; đúng -> lưu vào file; không đổi gì -> không hỏi.
+    /// Gage R&R: đo đủ N mẫu thì hết lượt, Repeat bị xoá; thiếu Repeat thì không lưu; tên có dấu bị từ chối.
+    #[test]
+    fn gage_rr_round() {
+        let mut app = HazeGardApp::with_context(egui::Context::default());
+        let dir = std::env::temp_dir().join(format!("hz_grr_app_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        app.store = DailyCsv { outdir: dir.clone(), systems: vec![String::new()] };
+        app.cfg.line = "VGI3".into();
+        app.cfg.t_offset = -0.5;
+        app.cfg.h_offset = 0.0;
+
+        app.test_set_grr("Nguyễn", "1", "1", "2");
+        assert_eq!(app.check_ready(), Some("Operator name: gõ không dấu (A-Z, 0-9)"));
+        app.test_set_grr("Nguyen Van A", "1", "1", "2");
+        assert_eq!(app.check_ready(), None);
+
+        app.on_result(Some(85.0), Some(1.20));
+        assert_eq!(app.k, 1);
+        app.n_samples = "9".into(); // đổi giữa lượt không có tác dụng: lượt đã chốt 2 mẫu
+        app.on_result(Some(85.2), Some(1.30));
+        assert_eq!(app.k, 0, "đủ 2 mẫu -> hết lượt");
+        assert!(app.repeat.is_empty(), "Repeat phải xoá để nhập lại");
+        app.on_result(Some(85.4), Some(1.40)); // chưa nhập Repeat -> không lưu
+
+        let p = grr_path(&dir, &Local::now().naive_local());
+        let text = std::fs::read_to_string(&p).unwrap();
+        let rows: Vec<&str> = text.lines().skip(1).collect();
+        assert_eq!(rows.len(), 2, "{text}");
+        assert!(rows[0].ends_with(",Nguyen Van A,1,1,1,84.5,1.20,-0.5,0"), "{}", rows[0]);
+        assert!(rows[1].ends_with(",Nguyen Van A,1,1,2,84.7,1.30,-0.5,0"), "{}", rows[1]);
+        assert!(!dir.join(format!("hazegarddata{}.csv", Local::now().format("%Y%m%d"))).exists(), "không ghi vào file đo online");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     #[test]
     fn settings_need_password() {
         let mut app = HazeGardApp::with_context(egui::Context::default());
